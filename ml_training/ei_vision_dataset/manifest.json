@@ -1,0 +1,22 @@
+{
+  "target_resolution": "320x240",
+  "counts": {
+    "training": {
+      "normal": 1330,
+      "flame_source": 930,
+      "smoke_hazard": 893
+    },
+    "testing": {
+      "normal": 207,
+      "flame_source": 119,
+      "smoke_hazard": 100
+    },
+    "skipped_corrupt": {
+      "total": 0
+    },
+    "skipped_duplicate": {
+      "total": 72
+    }
+  },
+  "total_images": 3579
+}

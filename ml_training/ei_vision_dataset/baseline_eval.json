@@ -1,0 +1,27 @@
+{
+  "train_samples": 3153,
+  "test_samples": 426,
+  "unseen_holdout_accuracy": 0.6479,
+  "classes": [
+    "normal",
+    "flame_source",
+    "smoke_hazard"
+  ],
+  "confusion_matrix": [
+    [
+      140,
+      34,
+      33
+    ],
+    [
+      25,
+      91,
+      3
+    ],
+    [
+      50,
+      5,
+      45
+    ]
+  ]
+}

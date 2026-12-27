@@ -1,0 +1,6 @@
+name: "Project AgniRakshak"
+description: "Autonomous Fire Detection, Multi-Sensor Fusion, Hazard Localization & Emergency Response Rover (GITACVPS004)"
+icon: "🔥"
+
+ports:
+  - 8085

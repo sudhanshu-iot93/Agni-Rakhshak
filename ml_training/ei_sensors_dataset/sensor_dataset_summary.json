@@ -1,0 +1,43 @@
+{
+  "total_csv_files": 760,
+  "total_rows": 9120,
+  "classes": [
+    "normal",
+    "smoke_early",
+    "fire_confirmed",
+    "false_alarm_light"
+  ],
+  "local_baseline_5fold_cv_accuracy": 1.0,
+  "confusion_matrix_labels": [
+    "normal",
+    "smoke_early",
+    "fire_confirmed",
+    "false_alarm_light"
+  ],
+  "confusion_matrix": [
+    [
+      190,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      190,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      190,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      190
+    ]
+  ]
+}

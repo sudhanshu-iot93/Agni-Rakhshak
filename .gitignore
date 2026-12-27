@@ -1,0 +1,38 @@
+# Python & UNO Q Runtime
+__pycache__/
+*.py[cod]
+.venv/
+.cache/
+*.db
+*.sqlite3
+firmware/unoq_agnirakshak/python/snapshots/
+firmware/unoq_agnirakshak/dataset/
+firmware/unoq_agnirakshak/models/*.eim
+
+# Large ML Raw Downloads & Curated Datasets (reproducible via ml_training/*.py scripts)
+ml_training/raw_downloads/
+ml_training/ei_vision_dataset/training/
+ml_training/ei_vision_dataset/testing/
+ml_training/ei_sensors_dataset/training/
+ml_training/ei_sensors_dataset/testing/
+*.zip
+*.rar
+
+# Node / React Web Dashboard
+apps/web-dashboard/node_modules/
+apps/web-dashboard/dist/
+.vite/
+
+# Flutter Android & Windows Desktop
+apps/mobile-desktop-flutter/.dart_tool/
+apps/mobile-desktop-flutter/build/
+apps/mobile-desktop-flutter/.flutter-plugins
+apps/mobile-desktop-flutter/.flutter-plugins-dependencies
+apps/mobile-desktop-flutter/.packages
+
+# Secrets & OS Files
+.env
+.env.*
+*firebase*adminsdk*.json
+.DS_Store
+Thumbs.db

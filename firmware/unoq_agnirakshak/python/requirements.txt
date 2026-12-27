@@ -1,0 +1,3 @@
+# Core dependencies (fastapi, uvicorn, pydantic, requests, opencv-python-headless, numpy, pillow)
+# are already pre-installed in ghcr.io/arduino/app-bricks/python-apps-base:0.12.0.
+# For standalone PC --simulate execution, install requirements-pc.txt instead.

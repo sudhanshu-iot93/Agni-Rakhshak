@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -66,7 +67,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
   final List<RoverTelemetry> _history = [];
   Timer? _demoTimer;
   Timer? _autoRetryTimer;
+  Timer? _holdTimer;
+  String _lastAlertKey = '';
   double _panSlider = 90.0;
+  double _trimSlider = 0.0;
+  bool _editingWaypoints = false;
+  List<List<double>> _draftWaypoints = [];
+  bool _scanningLan = false;
+  Map<String, dynamic>? _preflight;
+  List<Map<String, dynamic>> _replaySamples = [];
+  int _replayIdx = 0;
 
   bool get _isDesktop =>
       !kIsWeb &&
@@ -86,7 +96,66 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _lanCtrl = TextEditingController(text: _defaultLanUrl);
     _fbCtrl = TextEditingController(text: '');
     _beaconCtrl = TextEditingController(text: '');
+    HardwareKeyboard.instance.addHandler(_handleHardwareKey);
     _loadPrefsAndStart();
+  }
+
+  bool _handleHardwareKey(KeyEvent event) {
+    if (_profile != 'engineer') return false;
+    final focused = FocusManager.instance.primaryFocus?.context;
+    if (focused != null &&
+        focused.findAncestorWidgetOfExactType<EditableText>() != null) {
+      return false;
+    }
+    final map = <LogicalKeyboardKey, (int, int)>{
+      LogicalKeyboardKey.keyW: (170, 170),
+      LogicalKeyboardKey.arrowUp: (170, 170),
+      LogicalKeyboardKey.keyS: (-160, -160),
+      LogicalKeyboardKey.arrowDown: (-160, -160),
+      LogicalKeyboardKey.keyA: (-165, 165),
+      LogicalKeyboardKey.arrowLeft: (-165, 165),
+      LogicalKeyboardKey.keyD: (165, -165),
+      LogicalKeyboardKey.arrowRight: (165, -165),
+    };
+    if (event is KeyDownEvent) {
+      if (event.logicalKey == LogicalKeyboardKey.space) {
+        _stopHoldDrive();
+        return true;
+      }
+      final cmd = map[event.logicalKey];
+      if (cmd != null) {
+        _startHoldDrive(cmd.$1, cmd.$2);
+        return true;
+      }
+    } else if (event is KeyUpEvent && map.containsKey(event.logicalKey)) {
+      _stopHoldDrive();
+      return true;
+    }
+    return false;
+  }
+
+  void _startHoldDrive(int leftPwm, int rightPwm) {
+    _holdTimer?.cancel();
+    _dispatchCommand(
+      'manual_move',
+      extra: {'left_pwm': leftPwm, 'right_pwm': rightPwm},
+    );
+    if (leftPwm != 0 || rightPwm != 0) {
+      _holdTimer = Timer.periodic(const Duration(milliseconds: 260), (_) {
+        _dispatchCommand(
+          'manual_move',
+          extra: {'left_pwm': leftPwm, 'right_pwm': rightPwm},
+        );
+      });
+    }
+  }
+
+  void _stopHoldDrive() {
+    if (_holdTimer != null) {
+      _holdTimer?.cancel();
+      _holdTimer = null;
+    }
+    _dispatchCommand('manual_move', extra: {'left_pwm': 0, 'right_pwm': 0});
   }
 
   Future<void> _loadPrefsAndStart() async {
@@ -113,6 +182,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   void _pushTelemetry(RoverTelemetry next) {
     if (!mounted) return;
+    if (next.hazardLevel == 'CRITICAL') {
+      final key = '${next.hazardType}-${next.zone}';
+      if (_lastAlertKey != key) {
+        _lastAlertKey = key;
+        SystemSound.play(SystemSoundType.alert);
+      }
+    } else if (next.hazardLevel == 'NONE') {
+      _lastAlertKey = '';
+    }
     setState(() {
       _telemetry = next;
       _history.add(next);
@@ -242,6 +320,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleHardwareKey);
+    _holdTimer?.cancel();
     _demoTimer?.cancel();
     _autoRetryTimer?.cancel();
     _client.disconnect();
@@ -562,9 +642,63 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   yawDeg: _telemetry.yaw,
                   trail: _telemetry.trail,
                   hazards: _telemetry.hazards,
+                  arenaW: _telemetry.arenaWidth,
+                  arenaH: _telemetry.arenaHeight,
+                  gridCols: _telemetry.gridCols,
+                  gridRows: _telemetry.gridRows,
+                  occCells: _telemetry.occCells,
+                  heatCells: _telemetry.heatCells,
+                  rthPath: _telemetry.rthPath,
+                  waypoints: _telemetry.waypoints,
                 ),
               ),
             ),
+            if (_telemetry.plumeActive ||
+                _telemetry.rescanWpIdx != null ||
+                _telemetry.suppressActive) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  if (_telemetry.plumeActive)
+                    Chip(
+                      visualDensity: VisualDensity.compact,
+                      backgroundColor: const Color(0x33F59E0B),
+                      label: Text('Plume: ${_telemetry.plumeLabel}', style: const TextStyle(fontSize: 11)),
+                    ),
+                  if (_telemetry.rescanWpIdx != null)
+                    Chip(
+                      visualDensity: VisualDensity.compact,
+                      backgroundColor: const Color(0x3338BDF8),
+                      label: Text(
+                        'Re-Scan WP ${_telemetry.rescanWpIdx} (${_telemetry.rescanDueS}s)',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                  if (_telemetry.suppressActive)
+                    const Chip(
+                      visualDensity: VisualDensity.compact,
+                      backgroundColor: Color(0x44EF4444),
+                      label: Text('SUPPRESSION SWEEP ACTIVE', style: TextStyle(fontSize: 11)),
+                    ),
+                ],
+              ),
+            ],
+            if (_telemetry.evacuationActive) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Evacuation: ${_telemetry.evacuationRoute}',
+                style: const TextStyle(fontSize: 12, color: Color(0xFF67E8F9), fontWeight: FontWeight.w600),
+              ),
+            ],
+            if (_telemetry.slmAdvisory.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                'Edge SLM: ${_telemetry.slmAdvisory}',
+                style: const TextStyle(fontSize: 11.5, color: Color(0xFFCBD5E1)),
+              ),
+            ],
           ],
         ),
       ),
@@ -576,9 +710,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Rover Visual & Safety Summary',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              children: [
+                const Text(
+                  'Rover Visual & Safety Summary',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                ),
+                if (_isLiveLan)
+                  TextButton.icon(
+                    onPressed: () => _dispatchCommand('rotate_camera'),
+                    icon: const Icon(Icons.rotate_90_degrees_ccw, size: 15),
+                    label: Text(
+                      _telemetry.cameraRotate180 ? 'Flipped 180°' : 'Rotate 180°',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+              ],
             ),
             const SizedBox(height: 12),
             AspectRatio(
@@ -640,7 +790,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
                 ),
                 Text(
-                  'Pan ${_telemetry.panDeg}° • WP ${_telemetry.waypoint}/4',
+                  'Pan ${_telemetry.panDeg}° • WP ${_telemetry.waypoint}/${_telemetry.waypointCount}',
                   style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
                 ),
               ],
@@ -749,12 +899,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget _buildEngineerView(bool isWide) {
     final metrics = [
       ('Sharp PM2.5', '${_telemetry.pm25} µg/m³', 'A0'),
-      ('MQ-2 Gas', '${_telemetry.mq2Ratio}×', '${_telemetry.mq2V}V'),
-      ('MQ-135 Air', '${_telemetry.mq135Ratio}×', '${_telemetry.mq135V}V'),
+      ('MQ-2 Gas', '${_telemetry.mq2Ratio}×', '~${_telemetry.mq2Ppm}ppm${_telemetry.mqHeating ? ' (Heat)' : ''}'),
+      ('MQ-135 Air', '${_telemetry.mq135Ratio}×', '~${_telemetry.mq135Ppm}ppm'),
       ('4-Way IR', '${(_telemetry.flame * 100).round()}% (${_telemetry.flameDir})', 'N/E/S/W'),
       ('AHT30 Temp', '${_telemetry.tempC}°C', '${_telemetry.humidity}% RH'),
       ('Turret US/Pan', '${_telemetry.ultrasonicCm} cm', '${_telemetry.panDeg}° (D9/D11)'),
       ('AI Fusion', '${(_telemetry.confidence * 100).round()}%', _telemetry.aiSource),
+      ('Sensors MLP', '${(_telemetry.sensorsMlpConf * 100).round()}%', _telemetry.sensorsMlpLabel),
+      ('AI Latency', '${_telemetry.inferenceMs}ms', 'Fusion ${_telemetry.fusionMs}ms'),
+      ('Speed / Trim', '${_telemetry.speedScalePct}%', 'Trim ${_telemetry.trimPwm}'),
       ('Smolder Slope', '${_telemetry.pm25Rate}/s', _telemetry.earlySmolder ? 'RISING' : 'STEADY'),
       ('ArUco Resets', '${_telemetry.arucoResets}', _telemetry.objTempC > -50 ? '${_telemetry.objTempC}°C' : 'CV'),
     ];
@@ -843,6 +996,116 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   children: [
                     const Expanded(
                       child: Text(
+                        'Interactive SLAM Map & Patrol Waypoints',
+                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () => setState(() {
+                        _editingWaypoints = !_editingWaypoints;
+                        if (_editingWaypoints) _draftWaypoints = [];
+                      }),
+                      child: Text(_editingWaypoints ? 'Cancel' : 'Edit Waypoints'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                LayoutBuilder(
+                  builder: (ctx, box) {
+                    final w = box.maxWidth;
+                    final h = w * 0.75;
+                    return GestureDetector(
+                      onTapDown: (d) {
+                        if (!_editingWaypoints || _draftWaypoints.length >= 6) return;
+                        final mx = ((d.localPosition.dx / w) * _telemetry.arenaWidth)
+                            .clamp(0.25, _telemetry.arenaWidth - 0.25);
+                        final my = ((1.0 - d.localPosition.dy / h) * _telemetry.arenaHeight)
+                            .clamp(0.25, _telemetry.arenaHeight - 0.25);
+                        setState(() {
+                          _draftWaypoints = [
+                            ..._draftWaypoints,
+                            [
+                              double.parse(mx.toStringAsFixed(2)),
+                              double.parse(my.toStringAsFixed(2)),
+                            ],
+                          ];
+                        });
+                      },
+                      child: SizedBox(
+                        width: w,
+                        height: h,
+                        child: CustomPaint(
+                          painter: ArenaMapPainter(
+                            roverX: _telemetry.x,
+                            roverY: _telemetry.y,
+                            yawDeg: _telemetry.yaw,
+                            trail: _telemetry.trail,
+                            hazards: _telemetry.hazards,
+                            arenaW: _telemetry.arenaWidth,
+                            arenaH: _telemetry.arenaHeight,
+                            gridCols: _telemetry.gridCols,
+                            gridRows: _telemetry.gridRows,
+                            occCells: _telemetry.occCells,
+                            heatCells: _telemetry.heatCells,
+                            rthPath: _telemetry.rthPath,
+                            waypoints: _editingWaypoints ? _draftWaypoints : _telemetry.waypoints,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                if (_editingWaypoints) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      FilledButton(
+                        onPressed: _draftWaypoints.length >= 2
+                            ? () {
+                                _dispatchCommand('set_waypoints', extra: {'waypoints': _draftWaypoints});
+                                setState(() => _editingWaypoints = false);
+                              }
+                            : null,
+                        child: Text('Apply ${_draftWaypoints.length} Pins'),
+                      ),
+                      OutlinedButton(
+                        onPressed: () {
+                          _dispatchCommand('set_waypoints', extra: {
+                            'waypoints': [
+                              [1.0, 0.75],
+                              [3.0, 0.75],
+                              [3.0, 2.25],
+                              [1.0, 2.25],
+                            ],
+                            'arena_width_m': 4.0,
+                            'arena_height_m': 3.0,
+                          });
+                          setState(() => _editingWaypoints = false);
+                        },
+                        child: const Text('Reset 4×3m'),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Expanded(
+                      child: Text(
                         'Manual L298N Control & Safe Hazard Test',
                         style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
                         overflow: TextOverflow.ellipsis,
@@ -863,48 +1126,53 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   children: [
                     Column(
                       children: [
-                        IconButton.filledTonal(
-                          onPressed: () => _dispatchCommand(
-                            'manual_move',
-                            extra: {'left_pwm': 170, 'right_pwm': 170},
+                        Listener(
+                          onPointerDown: (_) => _startHoldDrive(170, 170),
+                          onPointerUp: (_) => _stopHoldDrive(),
+                          onPointerCancel: (_) => _stopHoldDrive(),
+                          child: IconButton.filledTonal(
+                            onPressed: () {},
+                            icon: const Icon(Icons.arrow_upward),
                           ),
-                          icon: const Icon(Icons.arrow_upward),
                         ),
                         Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            IconButton.filledTonal(
-                              onPressed: () => _dispatchCommand(
-                                'manual_move',
-                                extra: {'left_pwm': -165, 'right_pwm': 165},
+                            Listener(
+                              onPointerDown: (_) => _startHoldDrive(-165, 165),
+                              onPointerUp: (_) => _stopHoldDrive(),
+                              onPointerCancel: (_) => _stopHoldDrive(),
+                              child: IconButton.filledTonal(
+                                onPressed: () {},
+                                icon: const Icon(Icons.arrow_back),
                               ),
-                              icon: const Icon(Icons.arrow_back),
                             ),
                             const SizedBox(width: 6),
                             IconButton.filled(
                               style: IconButton.styleFrom(backgroundColor: const Color(0xFFEF4444)),
-                              onPressed: () => _dispatchCommand(
-                                'manual_move',
-                                extra: {'left_pwm': 0, 'right_pwm': 0},
-                              ),
+                              onPressed: _stopHoldDrive,
                               icon: const Icon(Icons.stop, color: Colors.white),
                             ),
                             const SizedBox(width: 6),
-                            IconButton.filledTonal(
-                              onPressed: () => _dispatchCommand(
-                                'manual_move',
-                                extra: {'left_pwm': 165, 'right_pwm': -165},
+                            Listener(
+                              onPointerDown: (_) => _startHoldDrive(165, -165),
+                              onPointerUp: (_) => _stopHoldDrive(),
+                              onPointerCancel: (_) => _stopHoldDrive(),
+                              child: IconButton.filledTonal(
+                                onPressed: () {},
+                                icon: const Icon(Icons.arrow_forward),
                               ),
-                              icon: const Icon(Icons.arrow_forward),
                             ),
                           ],
                         ),
-                        IconButton.filledTonal(
-                          onPressed: () => _dispatchCommand(
-                            'manual_move',
-                            extra: {'left_pwm': -160, 'right_pwm': -160},
+                        Listener(
+                          onPointerDown: (_) => _startHoldDrive(-160, -160),
+                          onPointerUp: (_) => _stopHoldDrive(),
+                          onPointerCancel: (_) => _stopHoldDrive(),
+                          child: IconButton.filledTonal(
+                            onPressed: () {},
+                            icon: const Icon(Icons.arrow_downward),
                           ),
-                          icon: const Icon(Icons.arrow_downward),
                         ),
                       ],
                     ),
@@ -923,33 +1191,60 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           'IR N:${(_telemetry.flameN * 100).round()}% E:${(_telemetry.flameE * 100).round()}% S:${(_telemetry.flameS * 100).round()}% W:${(_telemetry.flameW * 100).round()}%',
                           style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
                         ),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text('Pan ${_panSlider.round()}°', style: const TextStyle(fontSize: 12)),
-                            SizedBox(
-                              width: 150,
-                              child: Slider(
-                                value: _panSlider,
-                                min: 0,
-                                max: 180,
-                                onChanged: (v) {
-                                  setState(() => _panSlider = v);
-                                  _dispatchCommand(
-                                    'set_pan',
-                                    extra: {'pan_deg': v.round(), 'auto_sweep': false},
-                                  );
+                        ConstrainedBox(
+                          constraints: BoxConstraints(maxWidth: isWide ? 360 : 280),
+                          child: Row(
+                            children: [
+                              Text('Pan ${_panSlider.round()}°', style: const TextStyle(fontSize: 12)),
+                              Expanded(
+                                child: Slider(
+                                  value: _panSlider,
+                                  min: 0,
+                                  max: 180,
+                                  onChanged: (v) {
+                                    setState(() => _panSlider = v);
+                                    _dispatchCommand(
+                                      'set_pan',
+                                      extra: {'pan_deg': v.round(), 'auto_sweep': false},
+                                    );
+                                  },
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: () => _dispatchCommand(
+                                  'set_pan',
+                                  extra: {'pan_deg': 90, 'auto_sweep': true},
+                                ),
+                                child: const Text('Auto'),
+                              ),
+                            ],
+                          ),
+                        ),
+                        ConstrainedBox(
+                          constraints: BoxConstraints(maxWidth: isWide ? 360 : 280),
+                          child: Row(
+                            children: [
+                              Text('Trim ${_trimSlider.round()}', style: const TextStyle(fontSize: 12)),
+                              Expanded(
+                                child: Slider(
+                                  value: _trimSlider,
+                                  min: -40,
+                                  max: 40,
+                                  onChanged: (v) {
+                                    setState(() => _trimSlider = v);
+                                    _dispatchCommand('set_trim', extra: {'trim_pwm': v.round()});
+                                  },
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: () {
+                                  setState(() => _trimSlider = 0);
+                                  _dispatchCommand('set_trim', extra: {'trim_pwm': 0});
                                 },
+                                child: const Text('Center'),
                               ),
-                            ),
-                            TextButton(
-                              onPressed: () => _dispatchCommand(
-                                'set_pan',
-                                extra: {'pan_deg': 90, 'auto_sweep': true},
-                              ),
-                              child: const Text('Auto'),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                         const SizedBox(height: 6),
                         Wrap(
@@ -982,7 +1277,50 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             ),
                             OutlinedButton(
                               onPressed: () => _dispatchCommand('dry_pump'),
-                              child: Text('Dry Pump: ${_telemetry.pumpActive ? 'ON' : 'OFF'}'),
+                              child: Text(
+                                _telemetry.pumpInterlocked
+                                    ? 'Pump: LOCKED (CO2)'
+                                    : 'Dry Pump: ${_telemetry.pumpActive ? 'ON' : 'OFF'}',
+                              ),
+                            ),
+                            OutlinedButton(
+                              onPressed: () => _dispatchCommand('arm_suppression'),
+                              child: Text(
+                                _telemetry.suppressActive
+                                    ? 'Suppress: SWEEPING'
+                                    : (_telemetry.suppressArmed ? 'Suppress: ARMED' : 'Suppress: OFF'),
+                              ),
+                            ),
+                            OutlinedButton(
+                              onPressed: () => _dispatchCommand('calibrate'),
+                              child: Text(_telemetry.calibrated ? 'Room Calibrated' : 'Calibrate Room'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: () => _dispatchCommand('return_home'),
+                              icon: const Icon(Icons.home_outlined, size: 16),
+                              label: const Text('A* Return Home'),
+                            ),
+                            OutlinedButton(
+                              onPressed: () => _dispatchCommand('test_motor', extra: {'value': 'left'}),
+                              child: const Text('Test L'),
+                            ),
+                            OutlinedButton(
+                              onPressed: () => _dispatchCommand('test_motor', extra: {'value': 'right'}),
+                              child: const Text('Test R'),
+                            ),
+                            OutlinedButton(
+                              onPressed: () => _dispatchCommand(
+                                'set_motor_invert',
+                                extra: {'invert_left': !_telemetry.invertLeft},
+                              ),
+                              child: Text('Flip L: ${_telemetry.invertLeft ? 'INV' : 'NRM'}'),
+                            ),
+                            OutlinedButton(
+                              onPressed: () => _dispatchCommand(
+                                'set_motor_invert',
+                                extra: {'invert_right': !_telemetry.invertRight},
+                              ),
+                              child: Text('Flip R: ${_telemetry.invertRight ? 'INV' : 'NRM'}'),
                             ),
                           ],
                         ),
@@ -1064,21 +1402,54 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                FilledButton(
-                  onPressed: () {
-                    _savePrefs();
-                    _reconnect();
-                    if (_sourceMode == 'lan') {
-                      _dispatchCommand(
-                        'update_settings',
-                        extra: {
-                          'firebase_db_url': _fbCtrl.text.trim(),
-                          'beacon_host': _beaconCtrl.text.trim(),
-                        },
-                      );
-                    }
-                  },
-                  child: const Text('Save & Connect'),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton(
+                      onPressed: () {
+                        _savePrefs();
+                        _reconnect();
+                        if (_sourceMode == 'lan') {
+                          _dispatchCommand(
+                            'update_settings',
+                            extra: {
+                              'firebase_db_url': _fbCtrl.text.trim(),
+                              'beacon_host': _beaconCtrl.text.trim(),
+                            },
+                          );
+                        }
+                      },
+                      child: const Text('Save & Connect'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _scanningLan
+                          ? null
+                          : () async {
+                              setState(() => _scanningLan = true);
+                              final found = await _client.discoverUnoQ(hintUrl: _lanCtrl.text);
+                              if (!mounted) return;
+                              setState(() => _scanningLan = false);
+                              if (found != null) {
+                                _lanCtrl.text = found;
+                                _sourceMode = 'lan';
+                                _savePrefs();
+                                _reconnect();
+                              }
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    found != null
+                                        ? 'Found UNO Q at $found'
+                                        : 'No UNO Q found on local subnet (:8085)',
+                                  ),
+                                ),
+                              );
+                            },
+                      icon: const Icon(Icons.radar, size: 16),
+                      label: Text(_scanningLan ? 'Scanning LAN...' : 'Discover UNO Q'),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1091,35 +1462,139 @@ class _DashboardScreenState extends State<DashboardScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 4,
                   children: [
-                    const Expanded(
-                      child: Text(
-                        'System Audit Logs (Judging 6.4)',
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                    const Text(
+                      'Pre-Flight Diagnostics & Replay',
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
                     ),
-                    OutlinedButton.icon(
-                      onPressed: () {
-                        final csvLines = [
-                          'id,timestamp,hazard_type,zone,x,y,pm25,mq2_ratio,flame,temp_c,confidence',
-                          ..._telemetry.events.map(
-                            (e) =>
-                                '${e.id},${e.timestamp},"${e.hazardType}","${e.zone}",${e.x},${e.y},${e.pm25},${e.mq2Ratio},${e.flame},${e.tempC},${e.confidence}',
+                    Wrap(
+                      spacing: 6,
+                      children: [
+                        TextButton(
+                          onPressed: () async {
+                            final pf = await _client.fetchPreflight(_lanCtrl.text);
+                            if (mounted && pf != null) setState(() => _preflight = pf);
+                          },
+                          child: const Text('Self-Check'),
+                        ),
+                        TextButton(
+                          onPressed: () async {
+                            final rp = await _client.fetchReplay(_lanCtrl.text);
+                            if (mounted && rp != null) {
+                              final raw = (rp['samples'] as List?) ?? [];
+                              setState(() {
+                                _replaySamples = raw.whereType<Map<String, dynamic>>().toList();
+                                _replayIdx = 0;
+                              });
+                            }
+                          },
+                          child: Text('Replay (${_replaySamples.length})'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    ('OLED', (_preflight?['oled_ok'] as bool?) ?? _telemetry.oledOk),
+                    ('AHT30', (_preflight?['aht30_ok'] as bool?) ?? _telemetry.aht30Ok),
+                    ('MPU6050', (_preflight?['mpu6050_ok'] as bool?) ?? _telemetry.mpu6050Ok),
+                    ('Ultrasonic', (_preflight?['ultrasonic_ok'] as bool?) ?? _telemetry.ultrasonicOk),
+                    ('MLP', (_preflight?['sensors_mlp_available'] as bool?) ?? _telemetry.sensorsMlpAvailable),
+                    ('Calibrated', (_preflight?['calibrated'] as bool?) ?? _telemetry.calibrated),
+                  ]
+                      .map(
+                        (e) => Chip(
+                          visualDensity: VisualDensity.compact,
+                          backgroundColor: e.$2 ? const Color(0x2810B981) : const Color(0x28F59E0B),
+                          label: Text('${e.$1}: ${e.$2 ? 'OK' : 'WAIT'}', style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                ),
+                if (_telemetry.wireFaults.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'Wire Faults Detected: ${_telemetry.wireFaults.join(', ')}',
+                    style: const TextStyle(fontSize: 12, color: Color(0xFFFCA5A5), fontWeight: FontWeight.w700),
+                  ),
+                ],
+                if (_replaySamples.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Slider(
+                    value: _replayIdx.toDouble().clamp(0, (_replaySamples.length - 1).toDouble()),
+                    min: 0,
+                    max: math.max(1, _replaySamples.length - 1).toDouble(),
+                    onChanged: (v) => setState(() => _replayIdx = v.round()),
+                  ),
+                  Builder(
+                    builder: (_) {
+                      final s = _replaySamples[_replayIdx.clamp(0, _replaySamples.length - 1)];
+                      return Text(
+                        'Mode ${s['state']} • Pose (${s['x']}m, ${s['y']}m) • PM2.5 ${s['pm25']} • MQ2 ${s['mq2_ratio']}x • Temp ${s['temp_c']}C',
+                        style: const TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8)),
+                      );
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    const Text(
+                      'System Audit Logs (Judging 6.4)',
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                    ),
+                    Wrap(
+                      spacing: 6,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () {
+                            final csvLines = [
+                              'id,timestamp,hazard_type,zone,x,y,pm25,mq2_ratio,flame,temp_c,confidence',
+                              ..._telemetry.events.map(
+                                (e) =>
+                                    '${e.id},${e.timestamp},"${e.hazardType}","${e.zone}",${e.x},${e.y},${e.pm25},${e.mq2Ratio},${e.flame},${e.tempC},${e.confidence}',
+                              ),
+                            ].join('\n');
+                            Clipboard.setData(ClipboardData(text: csvLines));
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Audit CSV copied to clipboard'),
+                                duration: Duration(seconds: 2),
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.copy_all, size: 16),
+                          label: const Text('Copy CSV'),
+                        ),
+                        if (_isLiveLan)
+                          OutlinedButton(
+                            onPressed: () => _dispatchCommand('clear_logs'),
+                            child: const Text('Clear Logs'),
                           ),
-                        ].join('\n');
-                        Clipboard.setData(ClipboardData(text: csvLines));
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('Audit CSV copied to clipboard'),
-                            duration: Duration(seconds: 2),
-                          ),
-                        );
-                      },
-                      icon: const Icon(Icons.copy_all, size: 16),
-                      label: const Text('Copy CSV'),
+                      ],
                     ),
                   ],
                 ),

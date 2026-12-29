@@ -47,18 +47,24 @@ const float VREF = 3.3f;
 const float ADC_MAX = 4095.0f;
 const float DIVIDER_5V_SCALE = 1.6667f;
 
-const uint8_t OLED_ADDR    = 0x3C;
-const uint8_t AHT30_ADDR   = 0x38;
-const uint8_t MPU6050_ADDR = 0x68;
+const uint8_t OLED_ADDR     = 0x3C;
+const uint8_t AHT30_ADDR    = 0x38;
+const uint8_t MPU6050_ADDR  = 0x68;
 const uint8_t MLX90614_ADDR = 0x5A;
+const uint8_t PCF8574_ADDR  = 0x20; // Optional I2C relay expander (P0 = Water Pump / Suppression Relay)
+
+// Optional Quadrature/Optical Wheel Encoders (0 = odometry/IMU, 1 = wire FC-03 encoders on A4/A5 or spare pins)
+#define USE_WHEEL_ENCODERS 0
+const float ENC_TICKS_PER_METER = 320.0f;
 
 const unsigned long WARMUP_DURATION_MS = 4000UL;
-const float OBSTACLE_SLOW_CM = 48.0f;
-const float OBSTACLE_STOP_CM = 27.0f;
-const int CRUISE_PWM = 150;
-const int SLOW_PWM   = 105;
-const int TURN_PWM   = 155;
-const int PWM_RAMP_STEP = 12; // Max PWM delta per 20ms (~0.25s smooth ramp)
+const float OBSTACLE_SLOW_CM = 68.0f;
+const float OBSTACLE_STOP_CM = 24.0f;
+const int MAX_OPEN_PWM = 185;
+const int CRUISE_PWM   = 155;
+const int SLOW_PWM     = 105;
+const int TURN_PWM     = 155;
+const int PWM_RAMP_STEP = 14; // Responsive smooth trapezoidal ramp per 20ms
 
 const float PATROL_SPEED_MPS = 0.23f;
 const float TURN_RATE_DPS    = 78.0f;
@@ -70,7 +76,9 @@ enum RoverMode {
   MODE_MANUAL = 2,
   MODE_VERIFY = 3,
   MODE_ALERT = 4,
-  MODE_WARMUP = 5
+  MODE_WARMUP = 5,
+  MODE_RETURN_HOME = 6,
+  MODE_SUPPRESS = 7
 };
 
 volatile int currentMode = MODE_WARMUP;
@@ -86,6 +94,18 @@ bool ahtAvailable = false;
 bool mpuAvailable = false;
 bool mlxAvailable = false;
 bool inaAvailable = false;
+bool pcfAvailable = false;
+bool usAlive = false;
+bool batteryLow = false;
+bool pumpRelayed = false;
+uint16_t sensorFaultMask = 0; // b0=IR_N, b1=IR_E, b2=IR_S, b3=IR_W, b4=PM25, b5=MQ2, b6=MQ135, b7=US
+bool irConnected[3] = {true, true, true};
+unsigned long suppressStartedMs = 0;
+int motorTrimPwm = 0;      // Optional chassis L/R bias calibration (-40..+40 PWM)
+int speedScalePct = 100;   // Adaptive speed scalar (60..125%, throttled on smolder)
+float lastYawRateDps = 0.0f;
+float arenaMaxX = 4.0f;
+float arenaMaxY = 3.0f;
 
 int targetLeftPwm = 0;
 int targetRightPwm = 0;
@@ -100,22 +120,39 @@ int turretTargetAngle = 90;
 int turretSweepDir = 1;
 bool autoSweepEnabled = true;
 
-// Navigation, Zone Waypoints & Anti-Trap State
-const float PATROL_WAYPOINTS[4][2] = {
+// Navigation, Dynamic Arena Waypoints & Anti-Trap / Stall State
+float PATROL_WAYPOINTS[6][2] = {
   {1.0f, 0.75f},
   {3.0f, 0.75f},
   {3.0f, 2.25f},
-  {1.0f, 2.25f}
+  {1.0f, 2.25f},
+  {1.0f, 0.75f},
+  {3.0f, 0.75f}
 };
+int numWaypoints = 4;
 int currentWaypoint = 1;
 unsigned long waypointStartMs = 0;
 
 unsigned long bootMs = 0;
 unsigned long avoidUntilMs = 0;
-int avoidPhase = 0; // 0 = cruise, 1 = backup, 2 = turn
+int avoidPhase = 0; // 0 = cruise, 1 = backup, 2 = turn, 3 = wheel-stuck wiggle
 int avoidTurnDir = 1;
 unsigned long lastAvoidStartMs = 0;
 int consecutiveAvoids = 0;
+
+unsigned long stuckSinceMs = 0;
+float stuckRefUs = 120.0f;
+float stuckRefYaw = 0.0f;
+
+float visionOffsetX = -9.0f; // [-1.0..+1.0] horizontal flame offset from UNO Q AI, -9.0 = inactive
+unsigned long lastVisionOffMs = 0;
+bool cleanAirCalm = false;
+unsigned long lastDriftAdaptMs = 0;
+
+volatile long encLeftTicks = 0;
+volatile long encRightTicks = 0;
+long prevEncLeft = 0;
+long prevEncRight = 0;
 
 unsigned long seekTurnUntilMs = 0;
 int seekTurnPwm = 0;
@@ -158,13 +195,22 @@ unsigned long lastOdomMs = 0;
 unsigned long lastOledMs = 0;
 unsigned long lastAhtTriggerMs = 0;
 unsigned long lastBridgePingMs = 0;
+unsigned long lastFaultProbeMs = 0;
+unsigned long lastManualCmdMs = 0;
+unsigned long chimeUntilMs = 0;
+unsigned long lastPcfPollMs = 0;
 bool ahtWaitingConversion = false;
+bool readyBeepDone = false;
+bool estopLatched = false;
+bool prevEstopBtnDown = false;
+int invertLeft = 1;
+int invertRight = 1;
 char lanIpStr[24] = "no-net";
 
 // -------------------- Helper: Smooth Ramped L298N Drive --------------------
 void writeMotorPins(int leftPwm, int rightPwm) {
-  leftPwm = constrain(leftPwm, -255, 255);
-  rightPwm = constrain(rightPwm, -255, 255);
+  leftPwm = constrain(leftPwm * invertLeft, -255, 255);
+  rightPwm = constrain(rightPwm * invertRight, -255, 255);
 
   if (leftPwm > 0) {
     digitalWrite(PIN_IN1, HIGH);
@@ -249,7 +295,10 @@ void initMPU6050() {
 }
 
 float readMPU6050YawRateDps() {
-  if (!mpuAvailable) return 0.0f;
+  if (!mpuAvailable) {
+    lastYawRateDps = 0.0f;
+    return 0.0f;
+  }
   Wire.beginTransmission(MPU6050_ADDR);
   Wire.write(0x47);
   Wire.endTransmission(false);
@@ -258,9 +307,10 @@ float readMPU6050YawRateDps() {
     int16_t gz = (Wire.read() << 8) | Wire.read();
     float dps = (gz - gyroZBias) / 131.0f;
     if (fabs(dps) < 0.8f) dps = 0.0f;
+    lastYawRateDps = dps;
     return dps;
   }
-  return 0.0f;
+  return lastYawRateDps;
 }
 
 void initAHT30() {
@@ -324,9 +374,23 @@ void sampleSharpDust(unsigned long now) {
   float ugm3 = (170.0f * sharpRawV) - 85.0f;
   if (ugm3 < 0.0f) ugm3 = 0.0f;
   sharpDustUgm3 = ugm3;
+  if (vSensor < 0.04f || vSensor > 4.95f) sensorFaultMask |= (1 << 4);
+  else sensorFaultMask &= ~(1 << 4);
 }
 
-float readAnalogFlameNorm(int pin) {
+bool isAnalogPinOpen(int pin) {
+  pinMode(pin, INPUT);
+  delayMicroseconds(120);
+  int rFloat = analogRead(pin);
+  pinMode(pin, INPUT_PULLUP);
+  delayMicroseconds(200);
+  int rPullup = analogRead(pin);
+  pinMode(pin, INPUT);
+  return (rFloat < 1800 && (rPullup - rFloat) > 1400);
+}
+
+float readAnalogFlameNorm(int pin, int chIdx) {
+  if (!irConnected[chIdx]) return 0.0f;
   float v = (analogRead(pin) / ADC_MAX) * VREF;
   float norm = IR_ACTIVE_LOW ? ((VREF - v) / VREF) : (v / VREF);
   return constrain(norm, 0.0f, 1.0f);
@@ -342,15 +406,38 @@ void sampleAnalogAndIR(unsigned long now) {
   mq2RawV = 0.75f * mq2RawV + 0.25f * vMq2;
   mq135RawV = 0.75f * mq135RawV + 0.25f * vMq135;
 
-  // Adapt ambient clean-air baselines during WARMUP
+  if (vMq2 < 0.05f || vMq2 > 4.92f) sensorFaultMask |= (1 << 5);
+  else sensorFaultMask &= ~(1 << 5);
+  if (vMq135 < 0.05f || vMq135 > 4.92f) sensorFaultMask |= (1 << 6);
+  else sensorFaultMask &= ~(1 << 6);
+  if (!usAlive && (now - bootMs) > 3500UL) sensorFaultMask |= (1 << 7);
+  else sensorFaultMask &= ~(1 << 7);
+
+  // Adapt ambient clean-air baselines during WARMUP or slow clean-air drift re-zeroing
   if (currentMode == MODE_WARMUP) {
     mq2BaseV = 0.85f * mq2BaseV + 0.15f * mq2RawV;
     mq135BaseV = 0.85f * mq135BaseV + 0.15f * mq135RawV;
+  } else if (cleanAirCalm && (now - lastDriftAdaptMs >= 5000UL)) {
+    lastDriftAdaptMs = now;
+    if (fabs(mq2RawV - mq2BaseV) < 0.18f) mq2BaseV = 0.985f * mq2BaseV + 0.015f * mq2RawV;
+    if (fabs(mq135RawV - mq135BaseV) < 0.18f) mq135BaseV = 0.985f * mq135BaseV + 0.015f * mq135RawV;
   }
 
-  flameN = 0.65f * flameN + 0.35f * readAnalogFlameNorm(PIN_IR_NORTH);
-  flameE = 0.65f * flameE + 0.35f * readAnalogFlameNorm(PIN_IR_EAST);
-  flameS = 0.65f * flameS + 0.35f * readAnalogFlameNorm(PIN_IR_SOUTH);
+  // Periodic loose-wire / hot-plug verification for N/E/S analog IR pins
+  if (now - lastFaultProbeMs >= 2000UL) {
+    lastFaultProbeMs = now;
+    const int irPins[3] = {PIN_IR_NORTH, PIN_IR_EAST, PIN_IR_SOUTH};
+    for (int ch = 0; ch < 3; ch++) {
+      bool openPin = isAnalogPinOpen(irPins[ch]);
+      irConnected[ch] = !openPin;
+      if (openPin) sensorFaultMask |= (1 << ch);
+      else sensorFaultMask &= ~(1 << ch);
+    }
+  }
+
+  flameN = 0.65f * flameN + 0.35f * readAnalogFlameNorm(PIN_IR_NORTH, 0);
+  flameE = 0.65f * flameE + 0.35f * readAnalogFlameNorm(PIN_IR_EAST, 1);
+  flameS = 0.65f * flameS + 0.35f * readAnalogFlameNorm(PIN_IR_SOUTH, 2);
 
   bool westTrig = (digitalRead(PIN_IR_WEST) == (IR_ACTIVE_LOW ? LOW : HIGH));
   flameW = 0.65f * flameW + 0.35f * (westTrig ? 0.85f : 0.0f);
@@ -412,6 +499,7 @@ void updateTurretAndUltrasonic(unsigned long now) {
   }
 
   if (dur >= 115UL && dur <= 20000UL) {
+    usAlive = true;
     float cm = constrain((dur * 0.0343f) * 0.5f, 2.0f, 340.0f);
     ultrasonicCm = 0.65f * ultrasonicCm + 0.35f * cm;
     if (turretAngle < 70) usRightCm = ultrasonicCm;
@@ -454,11 +542,20 @@ void updateOdometry(unsigned long now) {
   while (poseYawDeg > 180.0f) poseYawDeg -= 360.0f;
   while (poseYawDeg < -180.0f) poseYawDeg += 360.0f;
 
+  float dist = 0.0f;
+#if USE_WHEEL_ENCODERS
+  long dL = encLeftTicks - prevEncLeft;
+  long dR = encRightTicks - prevEncRight;
+  prevEncLeft = encLeftTicks;
+  prevEncRight = encRightTicks;
+  dist = ((dL + dR) * 0.5f) / ENC_TICKS_PER_METER;
+#else
   float avgNorm = ((activeLeftPwm + activeRightPwm) * 0.5f) / 255.0f;
-  float dist = avgNorm * PATROL_SPEED_MPS * dt;
+  dist = avgNorm * PATROL_SPEED_MPS * dt;
+#endif
   float rad = poseYawDeg * (PI / 180.0f);
-  poseX = constrain(poseX + dist * cosf(rad), 0.0f, 4.0f);
-  poseY = constrain(poseY + dist * sinf(rad), 0.0f, 3.0f);
+  poseX = constrain(poseX + dist * cosf(rad), 0.0f, arenaMaxX);
+  poseY = constrain(poseY + dist * sinf(rad), 0.0f, arenaMaxY);
 }
 
 // -------------------- Helper: Autonomous Patrol + Smooth Anti-Trap --------------------
@@ -470,38 +567,83 @@ void updateNavigation(unsigned long now) {
     if (now - bootMs >= WARMUP_DURATION_MS) {
       currentMode = MODE_PATROL;
       waypointStartMs = now;
+      if (!readyBeepDone) {
+        readyBeepDone = true;
+        chimeUntilMs = now + 180UL;
+      }
     }
     return;
   }
 
-  if (currentMode == MODE_IDLE || currentMode == MODE_ALERT) {
+  if (currentMode == MODE_IDLE || currentMode == MODE_ALERT || batteryLow || estopLatched) {
     targetLeftPwm = 0;
     targetRightPwm = 0;
     return;
   }
 
-  if (currentMode == MODE_VERIFY) {
-    // Rotate body to lock Front Webcam + Ultrasonic onto E/S/W flame
-    if (seekTurnUntilMs == 0 && flameMax >= 0.38f && flameDirChar != 'N') {
-      if (flameDirChar == 'E') { seekTurnPwm = TURN_PWM; seekTurnUntilMs = now + 540; }
-      else if (flameDirChar == 'W') { seekTurnPwm = -TURN_PWM; seekTurnUntilMs = now + 540; }
-      else if (flameDirChar == 'S') { seekTurnPwm = TURN_PWM; seekTurnUntilMs = now + 1020; }
-    }
-    if (seekTurnUntilMs > 0 && now < seekTurnUntilMs) {
-      targetLeftPwm = seekTurnPwm;
-      targetRightPwm = -seekTurnPwm;
+  if (currentMode == MODE_SUPPRESS) {
+    autoSweepEnabled = false;
+    turretTargetAngle = (((now / 320UL) % 2UL) == 0UL) ? 75 : 105;
+    float frontDist = min(ultrasonicCm, usCenterCm);
+    if (frontDist > 48.0f && frontDist < 260.0f) {
+      targetLeftPwm = 80;
+      targetRightPwm = 80;
     } else {
-      seekTurnUntilMs = 0;
+      targetLeftPwm = 0;
+      targetRightPwm = 0;
+    }
+    if (suppressStartedMs > 0 && (now - suppressStartedMs) >= 3800UL) {
+      rpc_set_pump(0);
+      currentMode = MODE_ALERT;
+      suppressStartedMs = 0;
+    }
+    return;
+  }
+
+  if (currentMode == MODE_VERIFY) {
+    // Closed-loop 4-way IR + long-range Edge Impulse visual servo centering + 42 cm standoff
+    bool visActive = (lastVisionOffMs > 0 && (now - lastVisionOffMs) < 900UL && fabs(visionOffsetX) <= 1.0f);
+    if (flameS > flameN + 0.14f && flameS >= 0.32f) {
       turretTargetAngle = 90;
+      targetLeftPwm = TURN_PWM;
+      targetRightPwm = -TURN_PWM;
+      return;
+    }
+    float lrErr = flameE - flameW;
+    if (fabs(lrErr) > 0.08f && flameMax >= 0.30f) {
+      turretTargetAngle = 90;
+      int turnCmd = constrain((int)(lrErr * 175.0f), -TURN_PWM, TURN_PWM);
+      if (abs(turnCmd) < 85) turnCmd = (turnCmd >= 0) ? 85 : -85;
+      targetLeftPwm = turnCmd;
+      targetRightPwm = -turnCmd;
+      return;
+    }
+    if (visActive && fabs(visionOffsetX) > 0.12f) {
+      turretTargetAngle = constrain(90 - (int)(visionOffsetX * 32.0f), 45, 135);
+      int turnCmd = constrain((int)(visionOffsetX * 145.0f), -135, 135);
+      if (abs(turnCmd) < 75) turnCmd = (turnCmd >= 0) ? 75 : -75;
+      targetLeftPwm = turnCmd;
+      targetRightPwm = -turnCmd;
+      return;
+    }
+    turretTargetAngle = 90;
+    float frontDist = min(ultrasonicCm, usCenterCm);
+    if ((flameN >= 0.35f || visActive) && frontDist > 44.0f && frontDist < 260.0f) {
+      targetLeftPwm = 95;
+      targetRightPwm = 95;
+    } else {
       targetLeftPwm = 0;
       targetRightPwm = 0;
     }
     return;
   }
-  seekTurnUntilMs = 0;
 
   if (currentMode == MODE_MANUAL) {
-    if (usCenterCm < 16.0f && cmdLeftPwm > 0 && cmdRightPwm > 0) {
+    // Safety 900ms deadman watchdog prevents runaway if Wi-Fi drops during manual drive
+    if (lastManualCmdMs == 0 || (now - lastManualCmdMs) > 900UL) {
+      targetLeftPwm = 0;
+      targetRightPwm = 0;
+    } else if (usAlive && usCenterCm < 16.0f && cmdLeftPwm > 0 && cmdRightPwm > 0) {
       targetLeftPwm = 0;
       targetRightPwm = 0;
     } else {
@@ -511,8 +653,34 @@ void updateNavigation(unsigned long now) {
     return;
   }
 
-  // MODE_PATROL: 4-zone waypoint steering + proportional slowdown + anti-trap escape
+  // MODE_PATROL or MODE_RETURN_HOME: Continuous sonar gap-seeking + PD gyro heading + stall reflex
   float nearestFront = min(ultrasonicCm, usCenterCm);
+
+  // Wheel-stuck detection when driving strongly against an obstacle or floor mat
+  if (avoidPhase == 0 && (abs(activeLeftPwm) + abs(activeRightPwm)) > 200 && (mpuAvailable || (usAlive && nearestFront < 48.0f))) {
+    if (stuckSinceMs == 0) {
+      stuckSinceMs = now;
+      stuckRefUs = nearestFront;
+      stuckRefYaw = poseYawDeg;
+    } else if (now - stuckSinceMs >= 1800UL) {
+      bool noUsProgress = (!usAlive) || (fabs(nearestFront - stuckRefUs) < 2.2f);
+      bool noGyroProgress = (!mpuAvailable) || (fabs(poseYawDeg - stuckRefYaw) < 3.5f);
+      if (noUsProgress && noGyroProgress) {
+        avoidPhase = 3;
+        avoidUntilMs = now + 440;
+        avoidTurnDir = (usLeftCm >= usRightCm) ? -1 : 1;
+        stuckSinceMs = 0;
+        targetLeftPwm = -150;
+        targetRightPwm = -105;
+        return;
+      }
+      stuckSinceMs = now;
+      stuckRefUs = nearestFront;
+      stuckRefYaw = poseYawDeg;
+    }
+  } else {
+    stuckSinceMs = 0;
+  }
 
   if (avoidPhase == 0) {
     if (nearestFront < OBSTACLE_STOP_CM) {
@@ -522,16 +690,34 @@ void updateNavigation(unsigned long now) {
 
       avoidPhase = 1;
       avoidUntilMs = now + (consecutiveAvoids >= 3 ? 480 : 320);
-      avoidTurnDir = (usLeftCm >= usRightCm) ? -1 : 1;
+      float rightAvg = (sonarBins[0] + sonarBins[1] + sonarBins[2]) / 3.0f;
+      float leftAvg = (sonarBins[4] + sonarBins[5] + sonarBins[6]) / 3.0f;
+      avoidTurnDir = (leftAvg >= rightAvg) ? -1 : 1;
       targetLeftPwm = -135;
       targetRightPwm = -135;
     } else {
-      // Advance waypoint on arrival or timeout if blocked by arena furniture
-      float dx = PATROL_WAYPOINTS[currentWaypoint][0] - poseX;
-      float dy = PATROL_WAYPOINTS[currentWaypoint][1] - poseY;
+      float goalX = PATROL_WAYPOINTS[currentWaypoint][0];
+      float goalY = PATROL_WAYPOINTS[currentWaypoint][1];
+      float dx = goalX - poseX;
+      float dy = goalY - poseY;
       float dist = sqrtf(dx * dx + dy * dy);
-      if (dist < 0.28f || (waypointStartMs > 0 && now - waypointStartMs > 22000UL)) {
-        currentWaypoint = (currentWaypoint + 1) % 4;
+      if (currentMode == MODE_RETURN_HOME && dist < 0.25f) {
+        if (currentWaypoint + 1 < numWaypoints) {
+          currentWaypoint++;
+          waypointStartMs = now;
+          goalX = PATROL_WAYPOINTS[currentWaypoint][0];
+          goalY = PATROL_WAYPOINTS[currentWaypoint][1];
+          dx = goalX - poseX;
+          dy = goalY - poseY;
+        } else {
+          currentMode = MODE_IDLE;
+          targetLeftPwm = 0;
+          targetRightPwm = 0;
+          return;
+        }
+      }
+      if (currentMode == MODE_PATROL && (dist < 0.28f || (waypointStartMs > 0 && now - waypointStartMs > 22000UL))) {
+        currentWaypoint = (currentWaypoint + 1) % max(1, numWaypoints);
         waypointStartMs = now;
         dx = PATROL_WAYPOINTS[currentWaypoint][0] - poseX;
         dy = PATROL_WAYPOINTS[currentWaypoint][1] - poseY;
@@ -542,24 +728,37 @@ void updateNavigation(unsigned long now) {
       while (err > 180.0f) err -= 360.0f;
       while (err < -180.0f) err += 360.0f;
 
-      int baseSpd = (nearestFront < OBSTACLE_SLOW_CM) ? SLOW_PWM : CRUISE_PWM;
-      int wallBias = 0;
-      // Narrow-passage centering assist: steer gently away from closer side wall
-      if (usLeftCm < 36.0f && usLeftCm + 4.0f < usRightCm) {
-        wallBias = -constrain((int)((36.0f - usLeftCm) * 1.4f), 6, 32); // nudge right
-      } else if (usRightCm < 36.0f && usRightCm + 4.0f < usLeftCm) {
-        wallBias = constrain((int)((36.0f - usRightCm) * 1.4f), 6, 32);  // nudge left
+      // Adaptive cruise speed scaling: accelerate in wide open stretches, throttle in clutter/smolder
+      float openCenter = min(sonarBins[2], min(sonarBins[3], sonarBins[4]));
+      int nominalSpd = (nearestFront < OBSTACLE_SLOW_CM)
+        ? SLOW_PWM
+        : ((openCenter >= 105.0f && fabs(err) < 22.0f) ? MAX_OPEN_PWM : CRUISE_PWM);
+      int baseSpd = constrain((nominalSpd * speedScalePct) / 100, 75, 200);
+
+      // Continuous Vector Gap-Seeking across 7 sonar sectors (bin 0..2=Right, 4..6=Left)
+      float gapPull = 0.0f;
+      if (nearestFront < OBSTACLE_SLOW_CM || min(usLeftCm, usRightCm) < 42.0f) {
+        static const float binWeights[7] = {-1.0f, -0.68f, -0.35f, 0.0f, 0.35f, 0.68f, 1.0f};
+        float num = 0.0f, den = 0.01f;
+        for (int b = 0; b < 7; b++) {
+          float freeClamped = constrain(sonarBins[b], 15.0f, 140.0f);
+          num += freeClamped * binWeights[b];
+          den += freeClamped;
+        }
+        gapPull = (num / den) * 110.0f; // +ve steers left toward open left gap
       }
-      int steer = constrain((int)(err * 0.85f) + wallBias, -65, 65);
-      targetLeftPwm = constrain(baseSpd - steer, -220, 220);
-      targetRightPwm = constrain(baseSpd + steer, -220, 220);
+
+      // PD Gyro-damped heading + continuous sonar gap vector
+      float pdSteer = (0.90f * err) - (mpuAvailable ? 0.16f * lastYawRateDps : 0.0f) + gapPull;
+      int steer = constrain((int)pdSteer, -78, 78);
+      targetLeftPwm = constrain(baseSpd - steer + motorTrimPwm, -220, 220);
+      targetRightPwm = constrain(baseSpd + steer - motorTrimPwm, -220, 220);
     }
   } else if (avoidPhase == 1) {
     targetLeftPwm = -135;
     targetRightPwm = -135;
     if (now >= avoidUntilMs) {
       avoidPhase = 2;
-      // Deeper escape turn if stuck oscillating in a corner
       unsigned long turnDuration = (consecutiveAvoids >= 3) ? 880 : 520;
       if (consecutiveAvoids >= 3) consecutiveAvoids = 0;
       avoidUntilMs = now + turnDuration;
@@ -569,6 +768,13 @@ void updateNavigation(unsigned long now) {
     targetLeftPwm = spd;
     targetRightPwm = -spd;
     if (now >= avoidUntilMs) avoidPhase = 0;
+  } else if (avoidPhase == 3) {
+    targetLeftPwm = -150;
+    targetRightPwm = -95;
+    if (now >= avoidUntilMs) {
+      avoidPhase = 2;
+      avoidUntilMs = now + 460;
+    }
   }
 }
 
@@ -583,6 +789,8 @@ void updateOLED(unsigned long now) {
   else if (currentMode == MODE_MANUAL) modeStr = "MANUAL";
   else if (currentMode == MODE_VERIFY) modeStr = "VERIFYING";
   else if (currentMode == MODE_ALERT) modeStr = "FIRE ALERT!";
+  else if (currentMode == MODE_RETURN_HOME) modeStr = "RETURN HOME";
+  else if (currentMode == MODE_SUPPRESS) modeStr = "SUPPRESSING";
 
   bool mpuBridgeOk = (lastBridgePingMs > 0 && (now - lastBridgePingMs) < 5000UL);
   char line[24];
@@ -627,22 +835,31 @@ float readBatteryVoltage() {
 }
 
 // -------------------- RouterBridge RPC Methods --------------------
-// Keep payload <= 145 bytes to stay safely inside Arduino_RouterBridge's 256B limit.
+// Keep payload <= 150 bytes to stay safely inside Arduino_RouterBridge's 256B limit.
 String rpc_get_telemetry() {
   lastBridgePingMs = millis();
   float vbat = readBatteryVoltage();
-  char buf[196];
+  if (inaAvailable && vbat > 4.0f && vbat < 9.9f) batteryLow = true;
+  else if (vbat > 10.4f || !inaAvailable) batteryLow = false;
+
+  int diagMask = (oledAvailable ? 1 : 0) | (ahtAvailable ? 2 : 0) | (mpuAvailable ? 4 : 0) |
+                 (mlxAvailable ? 8 : 0) | (inaAvailable ? 16 : 0) | (usAlive ? 32 : 0);
+  char buf[228];
   snprintf(
     buf, sizeof(buf),
-    "v2,%d,%.2f,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%c,%.1f,%.0f,%.1f,%.0f,%d,%d,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.2f,%d,%d,%d",
+    "v2,%d,%.2f,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%c,%.1f,%.0f,%.1f,%.0f,%d,%d,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%u",
     (int)currentMode, poseX, poseY, poseYawDeg,
     sharpDustUgm3, mq2RawV, mq135RawV, mq2BaseV, mq135BaseV,
     flameMax, flameN, flameE, flameS, flameW, flameDirChar,
     ahtTempC, ahtHumidity, objTempC, ultrasonicCm, turretAngle, currentWaypoint + 1,
     sonarBins[0], sonarBins[1], sonarBins[2], sonarBins[3], sonarBins[4], sonarBins[5], sonarBins[6],
-    vbat, activeLeftPwm, activeRightPwm, mpuAvailable ? 1 : 0
+    vbat, activeLeftPwm, activeRightPwm, mpuAvailable ? 1 : 0, diagMask, (unsigned int)sensorFaultMask
   );
   return String(buf);
+}
+
+void rpc_set_trim(int trimPwm) {
+  motorTrimPwm = constrain(trimPwm, -40, 40);
 }
 
 void rpc_set_ip(String ipText) {
@@ -652,19 +869,97 @@ void rpc_set_ip(String ipText) {
 }
 
 void rpc_set_pose(float x, float y, float yaw) {
-  poseX = constrain(x, 0.0f, 4.0f);
-  poseY = constrain(y, 0.0f, 3.0f);
+  poseX = constrain(x, 0.0f, arenaMaxX);
+  poseY = constrain(y, 0.0f, arenaMaxY);
   poseYawDeg = yaw;
 }
 
+void rpc_set_speed_scale(int pct) {
+  speedScalePct = constrain(pct, 60, 125);
+}
+
+void rpc_set_target_offset(float normX) {
+  visionOffsetX = normX;
+  lastVisionOffMs = millis();
+}
+
+void rpc_notify_clean(int calm) {
+  cleanAirCalm = (calm != 0);
+}
+
+void rpc_set_waypoint_idx(int idx) {
+  currentWaypoint = constrain(idx, 0, max(0, numWaypoints - 1));
+  waypointStartMs = millis();
+}
+
+void rpc_set_arena(float w, float h) {
+  arenaMaxX = constrain(w, 1.5f, 12.0f);
+  arenaMaxY = constrain(h, 1.5f, 12.0f);
+}
+
+void rpc_set_waypoints(String wpCsv) {
+  // Compact CSV: "x1,y1;x2,y2;..." (<= 75 bytes safely under RouterBridge 256B cap)
+  int count = 0;
+  int start = 0;
+  while (start < (int)wpCsv.length() && count < 6) {
+    int semi = wpCsv.indexOf(';', start);
+    if (semi < 0) semi = wpCsv.length();
+    String pair = wpCsv.substring(start, semi);
+    int comma = pair.indexOf(',');
+    if (comma > 0) {
+      float wx = constrain(pair.substring(0, comma).toFloat(), 0.2f, arenaMaxX - 0.2f);
+      float wy = constrain(pair.substring(comma + 1).toFloat(), 0.2f, arenaMaxY - 0.2f);
+      PATROL_WAYPOINTS[count][0] = wx;
+      PATROL_WAYPOINTS[count][1] = wy;
+      count++;
+    }
+    start = semi + 1;
+  }
+  if (count >= 2) {
+    numWaypoints = count;
+    currentWaypoint = 0;
+    waypointStartMs = millis();
+  }
+}
+
+void rpc_set_pump(int active) {
+  pumpRelayed = (active != 0);
+  if (pcfAvailable) {
+    // Active-LOW opto-isolated relay on PCF8574 P0 (0xFF=all off, 0xFE=P0 ON)
+    Wire.beginTransmission(PCF8574_ADDR);
+    Wire.write(pumpRelayed ? (uint8_t)0xFE : (uint8_t)0xFF);
+    Wire.endTransmission();
+  }
+}
+
+void rpc_set_suppress(int active) {
+  if (active != 0) {
+    currentMode = MODE_SUPPRESS;
+    suppressStartedMs = millis();
+    autoSweepEnabled = false;
+    rpc_set_pump(1);
+  } else {
+    rpc_set_pump(0);
+    suppressStartedMs = 0;
+    if (currentMode == MODE_SUPPRESS) currentMode = MODE_ALERT;
+  }
+}
+
 void rpc_set_mode(int modeVal) {
-  currentMode = constrain(modeVal, 0, 5);
-  if (currentMode != MODE_PATROL) avoidPhase = 0;
+  currentMode = constrain(modeVal, 0, 7);
+  if (currentMode == MODE_PATROL || currentMode == MODE_MANUAL) estopLatched = false;
+  if (currentMode != MODE_PATROL && currentMode != MODE_RETURN_HOME) avoidPhase = 0;
+}
+
+void rpc_set_motor_invert(int invL, int invR) {
+  invertLeft = (invL < 0) ? -1 : 1;
+  invertRight = (invR < 0) ? -1 : 1;
 }
 
 void rpc_set_drive(int leftPwm, int rightPwm) {
   cmdLeftPwm = constrain(leftPwm, -255, 255);
   cmdRightPwm = constrain(rightPwm, -255, 255);
+  lastManualCmdMs = millis();
 }
 
 void rpc_set_pan(int angleDeg, int autoSweep) {
@@ -705,6 +1000,8 @@ void setup() {
   pinMode(PIN_US_ECHO, INPUT);
   pinMode(PIN_IR_WEST, INPUT_PULLUP);
   pinMode(PIN_BUZZER_LED, OUTPUT);
+  digitalWrite(PIN_BUZZER_LED, HIGH);
+  delay(55);
   digitalWrite(PIN_BUZZER_LED, LOW);
 
   Wire.begin();
@@ -723,11 +1020,31 @@ void setup() {
   initMPU6050();
   mlxAvailable = checkI2CDevice(MLX90614_ADDR);
   inaAvailable = checkI2CDevice(0x40);
+  pcfAvailable = checkI2CDevice(PCF8574_ADDR);
+  if (pcfAvailable) rpc_set_pump(0);
+
+  // Initial loose-wire check on analog IR channels before entering WARMUP
+  irConnected[0] = !isAnalogPinOpen(PIN_IR_NORTH);
+  irConnected[1] = !isAnalogPinOpen(PIN_IR_EAST);
+  irConnected[2] = !isAnalogPinOpen(PIN_IR_SOUTH);
+  for (int ch = 0; ch < 3; ch++) {
+    if (!irConnected[ch]) sensorFaultMask |= (1 << ch);
+  }
 
   Bridge.begin();
   Bridge.provide("get_telemetry", rpc_get_telemetry);
   Bridge.provide("set_ip", rpc_set_ip);
   Bridge.provide("set_mode", rpc_set_mode);
+  Bridge.provide("set_trim", rpc_set_trim);
+  Bridge.provide("set_speed_scale", rpc_set_speed_scale);
+  Bridge.provide("set_target_offset", rpc_set_target_offset);
+  Bridge.provide("set_waypoints", rpc_set_waypoints);
+  Bridge.provide("set_waypoint_idx", rpc_set_waypoint_idx);
+  Bridge.provide("set_arena", rpc_set_arena);
+  Bridge.provide("notify_clean", rpc_notify_clean);
+  Bridge.provide("set_pump", rpc_set_pump);
+  Bridge.provide("set_suppress", rpc_set_suppress);
+  Bridge.provide("set_motor_invert", rpc_set_motor_invert);
   Bridge.provide("set_drive", rpc_set_drive);
   Bridge.provide("set_pan", rpc_set_pan);
   Bridge.provide("set_alert", rpc_set_alert);
@@ -737,6 +1054,30 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
+
+  // Optional PCF8574 P1 Hardware E-Stop / Pause Switch (active LOW -> GND)
+  if (pcfAvailable && (now - lastPcfPollMs >= 80UL)) {
+    lastPcfPollMs = now;
+    Wire.requestFrom(PCF8574_ADDR, (uint8_t)1);
+    if (Wire.available() >= 1) {
+      uint8_t pcfVal = Wire.read();
+      bool btnDown = ((pcfVal & 0x02) == 0);
+      if (btnDown && !prevEstopBtnDown) {
+        estopLatched = !estopLatched;
+        if (estopLatched) {
+          currentMode = MODE_IDLE;
+          rpc_set_pump(0);
+          targetLeftPwm = 0;
+          targetRightPwm = 0;
+        } else {
+          currentMode = MODE_PATROL;
+          waypointStartMs = now;
+        }
+        chimeUntilMs = now + 140UL;
+      }
+      prevEstopBtnDown = btnDown;
+    }
+  }
 
   sampleSharpDust(now);
   sampleAnalogAndIR(now);
@@ -750,6 +1091,8 @@ void loop() {
   if (alertActive) {
     bool pulse = ((now / 250) % 2) == 0;
     digitalWrite(PIN_BUZZER_LED, pulse ? HIGH : LOW);
+  } else if (chimeUntilMs > now) {
+    digitalWrite(PIN_BUZZER_LED, HIGH);
   } else {
     digitalWrite(PIN_BUZZER_LED, LOW);
   }

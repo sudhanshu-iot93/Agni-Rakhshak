@@ -14,16 +14,20 @@ import {
   Download,
   FileText,
   Flame,
+  Home,
   MapPin,
   Pause,
   Play,
   Radar,
   Radio,
+  RefreshCw,
   RotateCcw,
+  ShieldAlert,
   ShieldCheck,
   Sliders,
   Square,
   UserCheck,
+  Video,
   Volume2,
   VolumeX,
   Wrench,
@@ -60,7 +64,45 @@ export default function App() {
   const [demoHazard, setDemoHazard] = useState('clear');
   const [panSlider, setPanSlider] = useState(90);
   const [voiceEnabled, setVoiceEnabled] = useState(() => localStorage.getItem('agni_v2_voice') === 'true');
+  const [hudEnabled, setHudEnabled] = useState(true);
+  const [streamNonce, setStreamNonce] = useState(0);
+  const [camPushActive, setCamPushActive] = useState(false);
+  const [camPushNote, setCamPushNote] = useState('');
+  const [preflight, setPreflight] = useState(null);
+  const [replayData, setReplayData] = useState([]);
+  const [replayIdx, setReplayIdx] = useState(0);
+  const [lockoutNote, setLockoutNote] = useState('');
+  const [editingWaypoints, setEditingWaypoints] = useState(false);
+  const [draftWaypoints, setDraftWaypoints] = useState([]);
+  const [arenaWInput, setArenaWInput] = useState('4.0');
+  const [arenaHInput, setArenaHInput] = useState('3.0');
+  const [trimPwm, setTrimPwm] = useState(0);
   const lastSpokenAlertRef = useRef('');
+  const camStreamRef = useRef(null);
+  const camPushTimerRef = useRef(null);
+  const retryTimerRef = useRef(null);
+  const holdTimerRef = useRef(null);
+
+  const playAlertChime = () => {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.setValueAtTime(1180, ctx.currentTime + 0.12);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.3);
+    } catch {
+      // ignore blocked audio context
+    }
+  };
 
   const demoHazardRef = useRef(demoHazard);
   demoHazardRef.current = demoHazard;
@@ -74,21 +116,180 @@ export default function App() {
   }, [voiceEnabled]);
 
   useEffect(() => {
-    if (!voiceEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    return () => {
+      if (camPushTimerRef.current) clearInterval(camPushTimerRef.current);
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      if (camStreamRef.current) {
+        camStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
+
+  const stopDeviceCamBridge = () => {
+    if (camPushTimerRef.current) {
+      clearInterval(camPushTimerRef.current);
+      camPushTimerRef.current = null;
+    }
+    if (camStreamRef.current) {
+      camStreamRef.current.getTracks().forEach((t) => t.stop());
+      camStreamRef.current = null;
+    }
+    setCamPushActive(false);
+  };
+
+  const toggleDeviceCamBridge = async () => {
+    if (camPushActive) {
+      stopDeviceCamBridge();
+      setCamPushNote('');
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setCamPushNote('Browser camera requires localhost or HTTPS context.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'environment' },
+        audio: false,
+      });
+      camStreamRef.current = stream;
+      const video = document.createElement('video');
+      video.srcObject = stream;
+      video.muted = true;
+      await video.play();
+      const canvas = document.createElement('canvas');
+      canvas.width = 480;
+      canvas.height = 360;
+      const ctx = canvas.getContext('2d');
+      const pushUrl = `${lanUrl.replace(/\/$/, '')}/api/camera/push`;
+      let inFlight = false;
+      setCamPushActive(true);
+      setCamPushNote('Streaming local camera -> UNO Q Vision AI');
+      camPushTimerRef.current = setInterval(() => {
+        if (inFlight || video.readyState < 2 || !ctx) return;
+        inFlight = true;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(
+          async (blob) => {
+            try {
+              if (blob) {
+                await fetch(pushUrl, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: blob });
+              }
+            } catch {
+              // ignore transient Wi-Fi drop
+            } finally {
+              inFlight = false;
+            }
+          },
+          'image/jpeg',
+          0.74
+        );
+      }, 75);
+    } catch (err) {
+      stopDeviceCamBridge();
+      setCamPushNote(`Cam denied/unavailable (${err?.message || 'error'})`);
+    }
+  };
+
+  const fetchPreflight = async () => {
+    if (!isLiveLan) return;
+    try {
+      const res = await fetch(`${lanUrl.replace(/\/$/, '')}/api/preflight`);
+      if (res.ok) setPreflight(await res.json());
+    } catch {
+      // ignore
+    }
+  };
+
+  const fetchReplay = async () => {
+    if (!isLiveLan) return;
+    try {
+      const res = await fetch(`${lanUrl.replace(/\/$/, '')}/api/replay?limit=160`);
+      if (res.ok) {
+        const d = await res.json();
+        setReplayData(d.samples || []);
+        setReplayIdx(Math.max(0, (d.samples || []).length - 1));
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
     if (telemetry.hazard_level === 'CRITICAL') {
       const key = `${telemetry.hazard_type}-${telemetry.pose?.zone}`;
       if (lastSpokenAlertRef.current !== key) {
         lastSpokenAlertRef.current = key;
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(
-          `Critical alert. ${telemetry.ai?.triage?.label || telemetry.hazard_type} detected in ${telemetry.pose?.zone}.`
-        );
-        window.speechSynthesis.speak(utter);
+        playAlertChime();
+        if (voiceEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(
+            `Critical alert. ${telemetry.ai?.triage?.label || telemetry.hazard_type} detected in ${telemetry.pose?.zone}.`
+          );
+          window.speechSynthesis.speak(utter);
+        }
       }
     } else if (telemetry.hazard_level === 'NONE') {
       lastSpokenAlertRef.current = '';
     }
   }, [voiceEnabled, telemetry.hazard_level, telemetry.hazard_type, telemetry.pose?.zone, telemetry.ai?.triage?.label]);
+
+  const startHoldDrive = (leftPwm, rightPwm) => {
+    if (holdTimerRef.current) clearInterval(holdTimerRef.current);
+    dispatchCommand('manual_move', { left_pwm: leftPwm, right_pwm: rightPwm });
+    if (leftPwm !== 0 || rightPwm !== 0) {
+      holdTimerRef.current = setInterval(() => {
+        dispatchCommand('manual_move', { left_pwm: leftPwm, right_pwm: rightPwm });
+      }, 260);
+    }
+  };
+
+  const stopHoldDrive = () => {
+    if (holdTimerRef.current) {
+      clearInterval(holdTimerRef.current);
+      holdTimerRef.current = null;
+      dispatchCommand('manual_move', { left_pwm: 0, right_pwm: 0 });
+    }
+  };
+
+  useEffect(() => {
+    if (profile !== 'engineer') return undefined;
+    const keyMap = {
+      w: [170, 170],
+      arrowup: [170, 170],
+      s: [-160, -160],
+      arrowdown: [-160, -160],
+      a: [-165, 165],
+      arrowleft: [-165, 165],
+      d: [165, -165],
+      arrowright: [165, -165],
+    };
+    const onKeyDown = (e) => {
+      if (e.repeat) return;
+      const tag = (e.target?.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const k = e.key.toLowerCase();
+      if (k === ' ') {
+        e.preventDefault();
+        stopHoldDrive();
+        dispatchCommand('manual_move', { left_pwm: 0, right_pwm: 0 });
+      } else if (keyMap[k]) {
+        e.preventDefault();
+        startHoldDrive(keyMap[k][0], keyMap[k][1]);
+      }
+    };
+    const onKeyUp = (e) => {
+      const k = e.key.toLowerCase();
+      if (keyMap[k]) stopHoldDrive();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      if (holdTimerRef.current) clearInterval(holdTimerRef.current);
+    };
+  }, [profile, isLiveLan, sourceMode, lanUrl]);
 
   useEffect(() => {
     localStorage.setItem('agni_v2_source', sourceMode);
@@ -254,7 +455,12 @@ export default function App() {
     }
 
     if (isLiveLan || sourceMode === 'lan') {
-      await sendLanCommand(lanUrl, { action, ...extra });
+      const res = await sendLanCommand(lanUrl, { action, ...extra });
+      if (res && res.interlocked) {
+        setLockoutNote(res.reason || 'Water pump locked out on electrical overheat.');
+      } else if (action === 'dry_pump' || action === 'acknowledge' || action === 'patrol') {
+        setLockoutNote('');
+      }
     } else if (sourceMode === 'firebase' && firebaseUrl) {
       const fbPatch = {};
       if (action === 'trigger_beacon') fbPatch.beacon_siren = true;
@@ -472,7 +678,43 @@ export default function App() {
                   <strong>{telemetry.pose?.zone}</strong> ({telemetry.pose?.x}m, {telemetry.pose?.y}m)
                 </span>
               </div>
-              <ArenaMap pose={telemetry.pose} hazards={telemetry.hazards} />
+              <ArenaMap
+                pose={telemetry.pose}
+                hazards={telemetry.hazards}
+                arenaWidth={telemetry.arena?.width_m ?? 4.0}
+                arenaHeight={telemetry.arena?.height_m ?? 3.0}
+                waypoints={telemetry.arena?.waypoints || []}
+                occCells={telemetry.arena?.occ_cells || []}
+                heatCells={telemetry.arena?.heat_cells || []}
+                rthPath={telemetry.arena?.rth_path || []}
+                gridCols={telemetry.arena?.cols ?? 16}
+                gridRows={telemetry.arena?.rows ?? 12}
+              />
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                {telemetry.arena?.plume_vector?.active && (
+                  <span className="badge warn">
+                    Plume: {telemetry.arena.plume_vector.label}
+                  </span>
+                )}
+                {telemetry.motors?.suppress_active && (
+                  <span className="badge danger">NOZZLE SWEEP SUPPRESSION ACTIVE</span>
+                )}
+                {telemetry.rescan_pending && (
+                  <span className="badge warn">
+                    Priority Re-Scan: WP {telemetry.rescan_pending.wp_idx} ({telemetry.rescan_pending.zone}) in {telemetry.rescan_pending.due_in_s}s
+                  </span>
+                )}
+              </div>
+              {telemetry.ai?.evacuation?.active && (
+                <p className="card-sub" style={{ marginTop: 8, color: '#67e8f9' }}>
+                  <strong>Evacuation Route:</strong> {telemetry.ai.evacuation.route}
+                </p>
+              )}
+              {telemetry.ai?.slm_advisory?.summary && (
+                <p className="card-sub" style={{ marginTop: 6, color: '#cbd5e1' }}>
+                  <strong>Edge SLM Advisory:</strong> {telemetry.ai.slm_advisory.summary}
+                </p>
+              )}
             </div>
 
             <div className="card">
@@ -481,16 +723,28 @@ export default function App() {
                   <Camera size={18} color="#38bdf8" />
                   Rover Visual Feed
                 </div>
-                <span className="card-sub">
-                  {telemetry.ai?.label === 'normal' ? 'Visual Check: Normal' : 'Visual Hazard Confirmed'}
-                </span>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                  {isLiveLan && (
+                    <span className="badge info mono" style={{ fontSize: '0.72rem' }}>
+                      {Math.round(telemetry.camera_fps ?? 0)} FPS
+                    </span>
+                  )}
+                  <span className="card-sub">
+                    {telemetry.ai?.label === 'normal' ? 'Normal' : `Hazard (${telemetry.ai?.label})`}
+                  </span>
+                </div>
               </div>
 
               <div className="camera-frame">
                 {isLiveLan ? (
                   <img
-                    src={`${lanUrl.replace(/\/$/, '')}/api/video_feed`}
+                    key={`${lanUrl}-${hudEnabled}-${streamNonce}`}
+                    src={`${lanUrl.replace(/\/$/, '')}/api/video_feed?hud=${hudEnabled ? 1 : 0}&r=${streamNonce}`}
                     alt="Rover Live MJPEG Stream"
+                    onError={() => {
+                      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+                      retryTimerRef.current = setTimeout(() => setStreamNonce((n) => n + 1), 1500);
+                    }}
                   />
                 ) : (
                   <div style={{ textAlign: 'center', padding: 24 }}>
@@ -510,10 +764,56 @@ export default function App() {
                   </div>
                 )}
                 <div className="camera-overlay">
-                  <span>Status: {telemetry.state} • Pan: {telemetry.motors?.pan_deg ?? 90}°</span>
+                  <span>Status: {telemetry.state} • Pan: {telemetry.motors?.pan_deg ?? 90}° • {telemetry.ai?.source || 'AI'}</span>
                   <span>Confidence: {Math.round((telemetry.confidence ?? 0) * 100)}%</span>
                 </div>
               </div>
+
+              {isLiveLan && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8, alignItems: 'center' }}>
+                  <button
+                    className="btn"
+                    style={{ padding: '4px 9px', fontSize: '0.75rem' }}
+                    onClick={() => {
+                      setHudEnabled((h) => !h);
+                      dispatchCommand('toggle_hud');
+                    }}
+                  >
+                    HUD: {hudEnabled ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    className={`btn ${telemetry.ai?.camera_rotate_180 ? 'primary' : ''}`}
+                    style={{ padding: '4px 9px', fontSize: '0.75rem' }}
+                    onClick={() => dispatchCommand('rotate_camera')}
+                  >
+                    Rotate 180°
+                  </button>
+                  <button
+                    className="btn"
+                    style={{ padding: '4px 9px', fontSize: '0.75rem' }}
+                    onClick={() => setStreamNonce((n) => n + 1)}
+                  >
+                    <RefreshCw size={12} /> Reconnect
+                  </button>
+                  <a
+                    className="btn"
+                    style={{ padding: '4px 9px', fontSize: '0.75rem', textDecoration: 'none' }}
+                    href={`${lanUrl.replace(/\/$/, '')}/api/snapshot.jpg`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <Download size={12} /> Snapshot
+                  </a>
+                  <button
+                    className={`btn ${camPushActive ? 'danger' : ''}`}
+                    style={{ padding: '4px 9px', fontSize: '0.75rem' }}
+                    onClick={toggleDeviceCamBridge}
+                  >
+                    <Video size={12} /> {camPushActive ? 'Stop Device Cam' : 'Use Device Cam'}
+                  </button>
+                </div>
+              )}
+              {camPushNote && <p className="card-sub" style={{ marginTop: 4 }}>{camPushNote}</p>}
 
               <div className="metric-grid" style={{ marginTop: 12, marginBottom: 0 }}>
                 <div className="metric-card">
@@ -540,7 +840,7 @@ export default function App() {
                     <Radar size={18} color="#38bdf8" />
                     Live Mini-Sonar Obstacle Radar
                   </div>
-                  <span className="card-sub mono">Pan {telemetry.motors?.pan_deg ?? 90}° • WP {telemetry.motors?.waypoint ?? 1}/4</span>
+                  <span className="card-sub mono">Pan {telemetry.motors?.pan_deg ?? 90}° • WP {telemetry.motors?.waypoint ?? 1}/{telemetry.motors?.waypoint_count ?? 4}</span>
                 </div>
                 <SonarRadar scan={telemetry.sonar_scan} panDeg={telemetry.motors?.pan_deg ?? 90} />
               </div>
@@ -626,12 +926,12 @@ export default function App() {
               <div className="metric-val">{telemetry.sensors?.pm25}<span className="metric-unit">µg/m³</span></div>
             </div>
             <div className="metric-card">
-              <div className="metric-label"><span>MQ-2 Gas Ratio</span><span className="mono">A1</span></div>
-              <div className="metric-val">{telemetry.sensors?.mq2_ratio}×<span className="metric-unit">{telemetry.sensors?.mq2_v}V</span></div>
+              <div className="metric-label"><span>MQ-2 Gas Ratio</span><span className="mono">{telemetry.sensors?.mq_heating ? 'WARMING' : 'A1'}</span></div>
+              <div className="metric-val">{telemetry.sensors?.mq2_ratio}×<span className="metric-unit">~{telemetry.sensors?.mq2_ppm ?? 0}ppm ({telemetry.sensors?.mq2_v}V)</span></div>
             </div>
             <div className="metric-card">
-              <div className="metric-label"><span>MQ-135 Air Ratio</span><span className="mono">A2</span></div>
-              <div className="metric-val">{telemetry.sensors?.mq135_ratio}×<span className="metric-unit">{telemetry.sensors?.mq135_v}V</span></div>
+              <div className="metric-label"><span>MQ-135 Air Ratio</span><span className="mono">{telemetry.sensors?.mq_heating ? 'WARMING' : 'A2'}</span></div>
+              <div className="metric-val">{telemetry.sensors?.mq135_ratio}×<span className="metric-unit">~{telemetry.sensors?.mq135_ppm ?? 0}ppm ({telemetry.sensors?.mq135_v}V)</span></div>
             </div>
             <div className="metric-card">
               <div className="metric-label"><span>4-Way IR Flame</span><span className="mono">N/E/S/W</span></div>
@@ -660,6 +960,13 @@ export default function App() {
               <div className="metric-label"><span>ArUco Drift Resets</span><span className="mono">CV</span></div>
               <div className="metric-val">{telemetry.pose?.aruco_resets ?? 0}<span className="metric-unit">{telemetry.sensors?.obj_temp_c > -50 ? `| ${telemetry.sensors.obj_temp_c}°C` : 'resets'}</span></div>
             </div>
+            <div className="metric-card">
+              <div className="metric-label"><span>Sensors Neural MLP</span><span className="mono">{telemetry.ai?.sensors_mlp?.available ? '3s WIN' : 'IDLE'}</span></div>
+              <div className="metric-val" style={{ fontSize: '1.1rem' }}>
+                {telemetry.ai?.sensors_mlp?.label || 'normal'}
+                <span className="metric-unit">{Math.round((telemetry.ai?.sensors_mlp?.confidence ?? 0) * 100)}%</span>
+              </div>
+            </div>
           </section>
 
           <div className="grid-2">
@@ -682,13 +989,105 @@ export default function App() {
                   <MapPin size={18} color="#38bdf8" />
                   Odometry &amp; Arena Localization
                 </div>
-                <button className="btn" onClick={() => dispatchCommand('reset_pose')}>
-                  <RotateCcw size={14} /> Zero Origin
-                </button>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    className={`btn ${editingWaypoints ? 'primary' : ''}`}
+                    onClick={() => {
+                      if (!editingWaypoints) {
+                        setArenaWInput(String(telemetry.arena?.width_m ?? 4.0));
+                        setArenaHInput(String(telemetry.arena?.height_m ?? 3.0));
+                        setDraftWaypoints([]);
+                      }
+                      setEditingWaypoints((v) => !v);
+                    }}
+                  >
+                    {editingWaypoints ? 'Cancel Edit' : 'Edit Waypoints'}
+                  </button>
+                  <button className="btn" onClick={() => dispatchCommand('reset_pose')}>
+                    <RotateCcw size={14} /> Zero Origin
+                  </button>
+                </div>
               </div>
-              <ArenaMap pose={telemetry.pose} hazards={telemetry.hazards} />
+              <ArenaMap
+                pose={telemetry.pose}
+                hazards={telemetry.hazards}
+                arenaWidth={editingWaypoints ? Number(arenaWInput) || 4.0 : (telemetry.arena?.width_m ?? 4.0)}
+                arenaHeight={editingWaypoints ? Number(arenaHInput) || 3.0 : (telemetry.arena?.height_m ?? 3.0)}
+                waypoints={editingWaypoints ? draftWaypoints : (telemetry.arena?.waypoints || [])}
+                occCells={telemetry.arena?.occ_cells || []}
+                heatCells={telemetry.arena?.heat_cells || []}
+                rthPath={telemetry.arena?.rth_path || []}
+                gridCols={telemetry.arena?.cols ?? 16}
+                gridRows={telemetry.arena?.rows ?? 12}
+                editable={editingWaypoints}
+                onAddWaypoint={(pt) => {
+                  setDraftWaypoints((prev) => (prev.length >= 6 ? prev : [...prev, pt]));
+                }}
+              />
+              {editingWaypoints && (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 10 }}>
+                  <label className="card-sub mono">
+                    W(m):
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="1.5"
+                      max="12"
+                      value={arenaWInput}
+                      onChange={(e) => setArenaWInput(e.target.value)}
+                      style={{ width: 60, marginLeft: 4 }}
+                    />
+                  </label>
+                  <label className="card-sub mono">
+                    H(m):
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="1.5"
+                      max="12"
+                      value={arenaHInput}
+                      onChange={(e) => setArenaHInput(e.target.value)}
+                      style={{ width: 60, marginLeft: 4 }}
+                    />
+                  </label>
+                  <button
+                    className="btn primary"
+                    disabled={draftWaypoints.length < 2}
+                    onClick={() => {
+                      dispatchCommand('set_waypoints', {
+                        waypoints: draftWaypoints,
+                        arena_width_m: Number(arenaWInput) || 4.0,
+                        arena_height_m: Number(arenaHInput) || 3.0,
+                      });
+                      setEditingWaypoints(false);
+                    }}
+                  >
+                    Apply {draftWaypoints.length} Waypoints
+                  </button>
+                  <button className="btn" onClick={() => setDraftWaypoints([])}>
+                    Clear Pins
+                  </button>
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      const def = [[1.0, 0.75], [3.0, 0.75], [3.0, 2.25], [1.0, 2.25]];
+                      setArenaWInput('4.0');
+                      setArenaHInput('3.0');
+                      setDraftWaypoints(def);
+                      dispatchCommand('set_waypoints', {
+                        waypoints: def,
+                        arena_width_m: 4.0,
+                        arena_height_m: 3.0,
+                      });
+                      setEditingWaypoints(false);
+                    }}
+                  >
+                    Reset 4×3m
+                  </button>
+                </div>
+              )}
               <p className="card-sub mono" style={{ marginTop: 8 }}>
-                Pose: ({telemetry.pose?.x}m, {telemetry.pose?.y}m, {telemetry.pose?.yaw}°) | WP {telemetry.motors?.waypoint ?? 1}/4 | L298N: L={telemetry.motors?.left_pwm} R={telemetry.motors?.right_pwm} | IMU: {telemetry.motors?.imu_ok ? 'MPU6050' : 'EST'} | Bat: {telemetry.sensors?.battery_v > 0 ? `${telemetry.sensors.battery_v.toFixed(1)}V` : '3S Pack'}
+                Pose: ({telemetry.pose?.x}m, {telemetry.pose?.y}m, {telemetry.pose?.yaw}°) | WP {telemetry.motors?.waypoint ?? 1}/{telemetry.motors?.waypoint_count ?? 4} | Spd: {telemetry.motors?.speed_scale_pct ?? 100}% | L298N: L={telemetry.motors?.left_pwm} R={telemetry.motors?.right_pwm} | IMU: {telemetry.motors?.imu_ok ? 'MPU6050' : 'EST'} | Bat: {telemetry.sensors?.battery_v > 0 ? `${telemetry.sensors.battery_v.toFixed(1)}V` : '3S Pack'}
               </p>
             </div>
           </div>
@@ -698,20 +1097,99 @@ export default function App() {
           <div className="card">
               <div className="card-head">
                 <div className="card-title"><Cpu size={18} color="#38bdf8" /> Diagnostic Override (L298N)</div>
-                <button className="btn" onClick={() => dispatchCommand('dry_pump')}>
-                  Dry Pump: {telemetry.motors?.pump_active ? 'ON' : 'OFF'}
-                </button>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    className={`btn ${telemetry.motors?.pump_interlocked ? 'danger' : ''}`}
+                    onClick={() => dispatchCommand('dry_pump')}
+                  >
+                    Dry Pump: {telemetry.motors?.pump_interlocked ? 'LOCKED (CO2)' : telemetry.motors?.pump_active ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    className={`btn ${telemetry.motors?.suppress_armed ? 'warning' : ''}`}
+                    onClick={() => dispatchCommand('arm_suppression')}
+                  >
+                    Auto-Suppress: {telemetry.motors?.suppress_active ? 'SWEEPING' : telemetry.motors?.suppress_armed ? 'ARMED' : 'OFF'}
+                  </button>
+                  <button
+                    className={`btn ${telemetry.ai?.calibrated ? 'success' : ''}`}
+                    onClick={() => dispatchCommand('calibrate')}
+                  >
+                    {telemetry.ai?.calibrated ? 'Room Calibrated' : 'Calibrate Room'}
+                  </button>
+                  <button className="btn" onClick={() => dispatchCommand('return_home')}>
+                    <Home size={14} /> A* Return Home
+                  </button>
+                </div>
               </div>
+              {lockoutNote && (
+                <p className="card-sub" style={{ color: '#fca5a5', marginBottom: 8 }}>
+                  <ShieldAlert size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                  {lockoutNote}
+                </p>
+              )}
               <div className="dpad">
                 <div />
-                <button className="btn" onClick={() => dispatchCommand('manual_move', { left_pwm: 170, right_pwm: 170 })}><ArrowUp size={18} /></button>
+                <button
+                  className="btn"
+                  title="Hold Forward (W / Up Arrow)"
+                  onPointerDown={() => startHoldDrive(170, 170)}
+                  onPointerUp={stopHoldDrive}
+                  onPointerLeave={stopHoldDrive}
+                  onPointerCancel={stopHoldDrive}
+                ><ArrowUp size={18} /></button>
                 <div />
-                <button className="btn" onClick={() => dispatchCommand('manual_move', { left_pwm: -165, right_pwm: 165 })}><ArrowLeft size={18} /></button>
-                <button className="btn danger" onClick={() => dispatchCommand('manual_move', { left_pwm: 0, right_pwm: 0 })}><Square size={16} /></button>
-                <button className="btn" onClick={() => dispatchCommand('manual_move', { left_pwm: 165, right_pwm: -165 })}><ArrowRight size={18} /></button>
+                <button
+                  className="btn"
+                  title="Hold Turn Left (A / Left Arrow)"
+                  onPointerDown={() => startHoldDrive(-165, 165)}
+                  onPointerUp={stopHoldDrive}
+                  onPointerLeave={stopHoldDrive}
+                  onPointerCancel={stopHoldDrive}
+                ><ArrowLeft size={18} /></button>
+                <button className="btn danger" title="Stop (Space)" onClick={() => { stopHoldDrive(); dispatchCommand('manual_move', { left_pwm: 0, right_pwm: 0 }); }}><Square size={16} /></button>
+                <button
+                  className="btn"
+                  title="Hold Turn Right (D / Right Arrow)"
+                  onPointerDown={() => startHoldDrive(165, -165)}
+                  onPointerUp={stopHoldDrive}
+                  onPointerLeave={stopHoldDrive}
+                  onPointerCancel={stopHoldDrive}
+                ><ArrowRight size={18} /></button>
                 <div />
-                <button className="btn" onClick={() => dispatchCommand('manual_move', { left_pwm: -160, right_pwm: -160 })}><ArrowDown size={18} /></button>
+                <button
+                  className="btn"
+                  title="Hold Reverse (S / Down Arrow)"
+                  onPointerDown={() => startHoldDrive(-160, -160)}
+                  onPointerUp={stopHoldDrive}
+                  onPointerLeave={stopHoldDrive}
+                  onPointerCancel={stopHoldDrive}
+                ><ArrowDown size={18} /></button>
                 <div />
+              </div>
+              <p className="card-sub" style={{ textAlign: 'center', marginTop: 4 }}>
+                Hold button or use WASD / Arrow keys (Space = Stop)
+              </p>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'center', marginTop: 8 }}>
+                <button className="btn" style={{ padding: '4px 8px', fontSize: '0.75rem' }} onClick={() => dispatchCommand('test_motor', { value: 'left' })}>
+                  Test Left Wheel
+                </button>
+                <button className="btn" style={{ padding: '4px 8px', fontSize: '0.75rem' }} onClick={() => dispatchCommand('test_motor', { value: 'right' })}>
+                  Test Right Wheel
+                </button>
+                <button
+                  className={`btn ${telemetry.motors?.invert_left ? 'warning' : ''}`}
+                  style={{ padding: '4px 8px', fontSize: '0.75rem' }}
+                  onClick={() => dispatchCommand('set_motor_invert', { invert_left: !telemetry.motors?.invert_left })}
+                >
+                  Flip L: {telemetry.motors?.invert_left ? 'INV' : 'NORM'}
+                </button>
+                <button
+                  className={`btn ${telemetry.motors?.invert_right ? 'warning' : ''}`}
+                  style={{ padding: '4px 8px', fontSize: '0.75rem' }}
+                  onClick={() => dispatchCommand('set_motor_invert', { invert_right: !telemetry.motors?.invert_right })}
+                >
+                  Flip R: {telemetry.motors?.invert_right ? 'INV' : 'NORM'}
+                </button>
               </div>
               <div style={{ marginTop: 12 }}>
                 <div className="card-sub" style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
@@ -733,6 +1211,33 @@ export default function App() {
                     const deg = Number(e.target.value);
                     setPanSlider(deg);
                     dispatchCommand('set_pan', { pan_deg: deg, auto_sweep: false });
+                  }}
+                  style={{ width: '100%' }}
+                />
+              </div>
+              <div style={{ marginTop: 10 }}>
+                <div className="card-sub" style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                  <span>L/R Motor Trim: {trimPwm > 0 ? `+${trimPwm}` : trimPwm} PWM</span>
+                  <button
+                    className="btn"
+                    style={{ padding: '2px 8px', fontSize: '0.72rem' }}
+                    onClick={() => {
+                      setTrimPwm(0);
+                      dispatchCommand('set_trim', { trim_pwm: 0 });
+                    }}
+                  >
+                    Center
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min="-40"
+                  max="40"
+                  value={trimPwm}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setTrimPwm(v);
+                    dispatchCommand('set_trim', { trim_pwm: v });
                   }}
                   style={{ width: '100%' }}
                 />
@@ -798,6 +1303,76 @@ export default function App() {
             </div>
           </div>
 
+          {/* Judge Pre-Flight Check & Mission Replay (Engineer Mode) */}
+          <div className="grid-2" style={{ marginBottom: 14 }}>
+            <div className="card">
+              <div className="card-head">
+                <div className="card-title"><ShieldCheck size={18} color="#38bdf8" /> Pre-Flight Hardware Diagnostics</div>
+                <button className="btn" onClick={fetchPreflight} disabled={!isLiveLan}>
+                  <RefreshCw size={14} /> Run Self-Check
+                </button>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {[
+                  ['MCU Bridge', preflight?.mcu_bridge ?? !telemetry.simulated],
+                  ['Vision AI (.eim)', preflight?.edge_impulse_vision ?? String(telemetry.ai?.source || '').includes('edge-impulse')],
+                  ['Sensors Neural MLP', preflight?.sensors_mlp_available ?? telemetry.ai?.sensors_mlp?.available],
+                  ['Room Calibrated', preflight?.calibrated ?? telemetry.ai?.calibrated],
+                  ['Camera Live', preflight?.camera_live ?? ((telemetry.camera_fps ?? 0) > 0 && !String(telemetry.camera_device || '').includes('No USB'))],
+                  ['OLED (0x3C)', preflight?.oled_ok ?? telemetry.diagnostics?.oled_ok],
+                  ['AHT30 (0x38)', preflight?.aht30_ok ?? telemetry.diagnostics?.aht30_ok],
+                  ['MPU6050 IMU', preflight?.mpu6050_ok ?? telemetry.diagnostics?.mpu6050_ok],
+                  ['Ultrasonic', preflight?.ultrasonic_ok ?? telemetry.diagnostics?.ultrasonic_ok],
+                  ['Beacon Auto-Link', preflight?.beacon_linked ?? Boolean(telemetry.beacon?.beacon_host)],
+                ].map(([label, ok]) => (
+                  <span key={label} className={`badge ${ok ? 'info' : 'warn'}`} style={{ padding: '4px 8px' }}>
+                    {label}: {ok ? 'OK' : 'WAIT'}
+                  </span>
+                ))}
+                {(telemetry.diagnostics?.faults || []).length > 0 && (
+                  <span className="badge danger" style={{ padding: '4px 8px' }}>
+                    Wire Faults: {telemetry.diagnostics.faults.join(', ')}
+                  </span>
+                )}
+              </div>
+              <p className="card-sub mono" style={{ marginTop: 8 }}>
+                Cam: {telemetry.camera_device || 'Standby'} ({Math.round(telemetry.camera_fps ?? 0)} FPS) | Vision: {telemetry.ai?.inference_ms ?? 0}ms | Fusion: {telemetry.ai?.fusion_ms ?? 0}ms | Beacon: {telemetry.beacon?.beacon_host || 'Auto-Scanning UDP :4210'}
+              </p>
+            </div>
+
+            <div className="card">
+              <div className="card-head">
+                <div className="card-title"><Activity size={18} color="#38bdf8" /> Mission Timeline Replay</div>
+                <button className="btn" onClick={fetchReplay} disabled={!isLiveLan}>
+                  Load Replay ({replayData.length})
+                </button>
+              </div>
+              {replayData.length === 0 ? (
+                <p className="card-sub">Click "Load Replay" while connected to scrub recorded patrol trajectory &amp; sensor history.</p>
+              ) : (
+                <div>
+                  <input
+                    type="range"
+                    min="0"
+                    max={Math.max(0, replayData.length - 1)}
+                    value={Math.min(replayIdx, replayData.length - 1)}
+                    onChange={(e) => setReplayIdx(Number(e.target.value))}
+                    style={{ width: '100%', marginBottom: 8 }}
+                  />
+                  {(() => {
+                    const s = replayData[Math.min(replayIdx, replayData.length - 1)];
+                    return s ? (
+                      <div className="mono card-sub" style={{ fontSize: '0.8rem', lineHeight: 1.55 }}>
+                        <div><strong>{new Date(s.timestamp * 1000).toLocaleTimeString()}</strong> • Mode: <strong>{s.state}</strong> • Pose: ({s.x}m, {s.y}m, {s.yaw}°)</div>
+                        <div>PM2.5: {s.pm25} | MQ-2: {s.mq2_ratio}× | Flame: {Math.round(s.flame * 100)}% | Temp: {s.temp_c}°C | US: {s.ultrasonic_cm}cm</div>
+                      </div>
+                    ) : null;
+                  })()}
+                </div>
+              )}
+            </div>
+          </div>
+
           {/* System Event Logs & Export (Judging 6.4) */}
           <div className="card">
             <div className="card-head">
@@ -816,6 +1391,11 @@ export default function App() {
                 )}
                 <button className="btn" onClick={() => exportLogs('csv')}><Download size={14} /> Export CSV</button>
                 <button className="btn" onClick={() => exportLogs('json')}><Download size={14} /> Export JSON</button>
+                {isLiveLan && (
+                  <button className="btn danger" onClick={() => dispatchCommand('clear_logs')}>
+                    Clear Logs
+                  </button>
+                )}
               </div>
             </div>
             <div className="log-table-wrap">

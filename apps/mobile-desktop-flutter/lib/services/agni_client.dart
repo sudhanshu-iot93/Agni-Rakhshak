@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 
@@ -78,6 +80,84 @@ class AgniClient {
         onStatus('offline');
       }
     });
+  }
+
+  Future<bool> _probeHealth(String baseUrl) async {
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl/api/health'))
+          .timeout(const Duration(milliseconds: 450));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        return data['status'] == 'ok' && data.containsKey('mcu_connected');
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  Future<String?> discoverUnoQ({String? hintUrl}) async {
+    final candidates = <String>{};
+    if (hintUrl != null && hintUrl.trim().isNotEmpty) {
+      candidates.add(hintUrl.trim().replaceAll(RegExp(r'/$'), ''));
+    }
+    candidates.addAll([
+      'http://127.0.0.1:8085',
+      'http://192.168.43.10:8085',
+      'http://10.151.120.178:8085',
+    ]);
+
+    for (final url in candidates) {
+      if (await _probeHealth(url)) return url;
+    }
+
+    if (kIsWeb) return null;
+    try {
+      final ifaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
+      final hosts = <String>[];
+      for (final nic in ifaces) {
+        for (final addr in nic.addresses) {
+          final parts = addr.address.split('.');
+          if (parts.length == 4 && !addr.address.startsWith('127.')) {
+            final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+            for (var i = 1; i <= 254; i++) {
+              final cand = 'http://$prefix.$i:8085';
+              if (!candidates.contains(cand)) hosts.add(cand);
+            }
+          }
+        }
+      }
+      for (var i = 0; i < hosts.length; i += 32) {
+        final chunk = hosts.sublist(i, i + 32 > hosts.length ? hosts.length : i + 32);
+        String? found;
+        await Future.wait(chunk.map((u) async {
+          if (found == null && await _probeHealth(u)) found = u;
+        }));
+        if (found != null) return found;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> fetchPreflight(String lanBaseUrl) async {
+    final clean = lanBaseUrl.trim().replaceAll(RegExp(r'/$'), '');
+    try {
+      final res = await http
+          .get(Uri.parse('$clean/api/preflight'))
+          .timeout(const Duration(seconds: 2));
+      if (res.statusCode == 200) return jsonDecode(res.body) as Map<String, dynamic>;
+    } catch (_) {}
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> fetchReplay(String lanBaseUrl) async {
+    final clean = lanBaseUrl.trim().replaceAll(RegExp(r'/$'), '');
+    try {
+      final res = await http
+          .get(Uri.parse('$clean/api/replay?limit=120'))
+          .timeout(const Duration(seconds: 2));
+      if (res.statusCode == 200) return jsonDecode(res.body) as Map<String, dynamic>;
+    } catch (_) {}
+    return null;
   }
 
   Future<void> sendLanCommand(

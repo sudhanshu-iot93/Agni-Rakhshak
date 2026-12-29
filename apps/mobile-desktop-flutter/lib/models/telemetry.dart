@@ -62,6 +62,22 @@ class SonarBin {
   }
 }
 
+class GridCell {
+  final int col;
+  final int row;
+  final double val;
+
+  const GridCell({required this.col, required this.row, required this.val});
+
+  factory GridCell.fromList(List<dynamic> raw) {
+    return GridCell(
+      col: raw.isNotEmpty ? (raw[0] as num?)?.toInt() ?? 0 : 0,
+      row: raw.length > 1 ? (raw[1] as num?)?.toInt() ?? 0 : 0,
+      val: raw.length > 2 ? (raw[2] as num?)?.toDouble() ?? 0.0 : 0.0,
+    );
+  }
+}
+
 class AlertEvent {
   final int id;
   final double timestamp;
@@ -135,8 +151,11 @@ class RoverTelemetry {
   final bool earlySmolder;
   final double mq2V;
   final double mq2Ratio;
+  final int mq2Ppm;
   final double mq135V;
   final double mq135Ratio;
+  final int mq135Ppm;
+  final bool mqHeating;
   final double flame;
   final double flameN;
   final double flameE;
@@ -156,9 +175,45 @@ class RoverTelemetry {
   final String motorMode;
   final bool imuOk;
   final bool pumpActive;
+  final bool pumpInterlocked;
+  final bool suppressArmed;
+  final bool suppressActive;
+  final bool invertLeft;
+  final bool invertRight;
+  final int trimPwm;
+  final int speedScalePct;
+  final int waypointCount;
+  final bool autoRthLowBat;
+  final double arenaWidth;
+  final double arenaHeight;
+  final int gridCols;
+  final int gridRows;
+  final List<List<double>> waypoints;
+  final List<GridCell> occCells;
+  final List<GridCell> heatCells;
+  final List<List<double>> rthPath;
+  final bool plumeActive;
+  final String plumeLabel;
+  final int? rescanWpIdx;
+  final int rescanDueS;
   final String aiSource;
   final String aiLabel;
   final double visionScore;
+  final double inferenceMs;
+  final double fusionMs;
+  final bool calibrated;
+  final bool cameraRotate180;
+  final String sensorsMlpLabel;
+  final double sensorsMlpConf;
+  final bool sensorsMlpAvailable;
+  final String slmAdvisory;
+  final bool evacuationActive;
+  final String evacuationRoute;
+  final List<String> wireFaults;
+  final bool oledOk;
+  final bool aht30Ok;
+  final bool mpu6050Ok;
+  final bool ultrasonicOk;
   final String triageCategory;
   final String triageLabel;
   final String triageExtinguisher;
@@ -187,8 +242,11 @@ class RoverTelemetry {
     required this.earlySmolder,
     required this.mq2V,
     required this.mq2Ratio,
+    this.mq2Ppm = 0,
     required this.mq135V,
     required this.mq135Ratio,
+    this.mq135Ppm = 0,
+    this.mqHeating = false,
     required this.flame,
     required this.flameN,
     required this.flameE,
@@ -208,9 +266,50 @@ class RoverTelemetry {
     required this.motorMode,
     required this.imuOk,
     required this.pumpActive,
+    this.pumpInterlocked = false,
+    this.suppressArmed = false,
+    this.suppressActive = false,
+    this.invertLeft = false,
+    this.invertRight = false,
+    this.trimPwm = 0,
+    this.speedScalePct = 100,
+    this.waypointCount = 4,
+    this.autoRthLowBat = false,
+    this.arenaWidth = 4.0,
+    this.arenaHeight = 3.0,
+    this.gridCols = 16,
+    this.gridRows = 12,
+    this.waypoints = const [
+      [1.0, 0.75],
+      [3.0, 0.75],
+      [3.0, 2.25],
+      [1.0, 2.25],
+    ],
+    this.occCells = const [],
+    this.heatCells = const [],
+    this.rthPath = const [],
+    this.plumeActive = false,
+    this.plumeLabel = 'Stable Ambient',
+    this.rescanWpIdx,
+    this.rescanDueS = 0,
     required this.aiSource,
     required this.aiLabel,
     required this.visionScore,
+    this.inferenceMs = 0.0,
+    this.fusionMs = 0.0,
+    this.calibrated = false,
+    this.cameraRotate180 = false,
+    this.sensorsMlpLabel = 'normal',
+    this.sensorsMlpConf = 0.0,
+    this.sensorsMlpAvailable = false,
+    this.slmAdvisory = '',
+    this.evacuationActive = false,
+    this.evacuationRoute = '',
+    this.wireFaults = const [],
+    this.oledOk = false,
+    this.aht30Ok = false,
+    this.mpu6050Ok = false,
+    this.ultrasonicOk = false,
     required this.triageCategory,
     required this.triageLabel,
     required this.triageExtinguisher,
@@ -292,11 +391,23 @@ class RoverTelemetry {
     final motors = (json['motors'] as Map<String, dynamic>?) ?? {};
     final ai = (json['ai'] as Map<String, dynamic>?) ?? {};
     final beacon = (json['beacon'] as Map<String, dynamic>?) ?? {};
+    final arena = (json['arena'] as Map<String, dynamic>?) ?? {};
+    final diag = (json['diagnostics'] as Map<String, dynamic>?) ?? {};
+    final rescan = json['rescan_pending'] as Map<String, dynamic>?;
+    final plume = (arena['plume_vector'] as Map<String, dynamic>?) ?? {};
+    final mlp = (ai['sensors_mlp'] as Map<String, dynamic>?) ?? {};
+    final slm = (ai['slm_advisory'] as Map<String, dynamic>?) ?? {};
+    final evac = (ai['evacuation'] as Map<String, dynamic>?) ?? {};
 
     final trailRaw = (pose['trail'] as List?) ?? [];
     final scanRaw = (json['sonar_scan'] as List?) ?? [];
     final hazardsRaw = (json['hazards'] as List?) ?? [];
     final eventsRaw = (json['events'] as List?) ?? [];
+    final wpRaw = (arena['waypoints'] as List?) ?? [];
+    final occRaw = (arena['occ_cells'] as List?) ?? [];
+    final heatRaw = (arena['heat_cells'] as List?) ?? [];
+    final rthRaw = (arena['rth_path'] as List?) ?? [];
+    final faultsRaw = (diag['faults'] as List?) ?? [];
     final flameDirs = (sensors['flame_dirs'] as Map<String, dynamic>?) ?? {};
     final ror = (json['rate_of_rise'] as Map<String, dynamic>?) ?? {};
     final triage = (ai['triage'] as Map<String, dynamic>?) ?? {};
@@ -330,8 +441,11 @@ class RoverTelemetry {
       earlySmolder: (ror['early_smolder'] as bool?) ?? false,
       mq2V: (sensors['mq2_v'] as num?)?.toDouble() ?? 0.85,
       mq2Ratio: (sensors['mq2_ratio'] as num?)?.toDouble() ?? 1.0,
+      mq2Ppm: (sensors['mq2_ppm'] as num?)?.toInt() ?? 0,
       mq135V: (sensors['mq135_v'] as num?)?.toDouble() ?? 0.85,
       mq135Ratio: (sensors['mq135_ratio'] as num?)?.toDouble() ?? 1.0,
+      mq135Ppm: (sensors['mq135_ppm'] as num?)?.toInt() ?? 0,
+      mqHeating: (sensors['mq_heating'] as bool?) ?? false,
       flame: (sensors['flame'] as num?)?.toDouble() ?? 0.0,
       flameN: (flameDirs['N'] as num?)?.toDouble() ?? (sensors['flame'] as num?)?.toDouble() ?? 0.0,
       flameE: (flameDirs['E'] as num?)?.toDouble() ?? 0.0,
@@ -351,9 +465,53 @@ class RoverTelemetry {
       motorMode: motors['mode']?.toString() ?? 'IDLE',
       imuOk: (motors['imu_ok'] as bool?) ?? false,
       pumpActive: (motors['pump_active'] as bool?) ?? false,
+      pumpInterlocked: (motors['pump_interlocked'] as bool?) ?? false,
+      suppressArmed: (motors['suppress_armed'] as bool?) ?? false,
+      suppressActive: (motors['suppress_active'] as bool?) ?? false,
+      invertLeft: (motors['invert_left'] as bool?) ?? false,
+      invertRight: (motors['invert_right'] as bool?) ?? false,
+      trimPwm: (motors['trim_pwm'] as num?)?.toInt() ?? 0,
+      speedScalePct: (motors['speed_scale_pct'] as num?)?.toInt() ?? 100,
+      waypointCount: (motors['waypoint_count'] as num?)?.toInt() ?? 4,
+      autoRthLowBat: (motors['auto_rth_low_bat'] as bool?) ?? false,
+      arenaWidth: (arena['width_m'] as num?)?.toDouble() ?? 4.0,
+      arenaHeight: (arena['height_m'] as num?)?.toDouble() ?? 3.0,
+      gridCols: (arena['cols'] as num?)?.toInt() ?? 16,
+      gridRows: (arena['rows'] as num?)?.toInt() ?? 12,
+      waypoints: wpRaw
+          .whereType<List>()
+          .where((w) => w.length >= 2)
+          .map((w) => [(w[0] as num).toDouble(), (w[1] as num).toDouble()])
+          .toList(),
+      occCells: occRaw.whereType<List>().map(GridCell.fromList).toList(),
+      heatCells: heatRaw.whereType<List>().map(GridCell.fromList).toList(),
+      rthPath: rthRaw
+          .whereType<List>()
+          .where((w) => w.length >= 2)
+          .map((w) => [(w[0] as num).toDouble(), (w[1] as num).toDouble()])
+          .toList(),
+      plumeActive: (plume['active'] as bool?) ?? false,
+      plumeLabel: plume['label']?.toString() ?? 'Stable Ambient',
+      rescanWpIdx: (rescan?['wp_idx'] as num?)?.toInt(),
+      rescanDueS: (rescan?['due_in_s'] as num?)?.toInt() ?? 0,
       aiSource: ai['source']?.toString() ?? 'fusion',
       aiLabel: ai['label']?.toString() ?? 'normal',
       visionScore: (ai['vision_score'] as num?)?.toDouble() ?? 0.0,
+      inferenceMs: (ai['inference_ms'] as num?)?.toDouble() ?? 0.0,
+      fusionMs: (ai['fusion_ms'] as num?)?.toDouble() ?? 0.0,
+      calibrated: (ai['calibrated'] as bool?) ?? false,
+      cameraRotate180: (ai['camera_rotate_180'] as bool?) ?? false,
+      sensorsMlpLabel: mlp['label']?.toString() ?? 'normal',
+      sensorsMlpConf: (mlp['confidence'] as num?)?.toDouble() ?? 0.0,
+      sensorsMlpAvailable: (mlp['available'] as bool?) ?? false,
+      slmAdvisory: slm['summary']?.toString() ?? '',
+      evacuationActive: (evac['active'] as bool?) ?? false,
+      evacuationRoute: evac['route']?.toString() ?? '',
+      wireFaults: faultsRaw.map((e) => e.toString()).toList(),
+      oledOk: (diag['oled_ok'] as bool?) ?? false,
+      aht30Ok: (diag['aht30_ok'] as bool?) ?? false,
+      mpu6050Ok: (diag['mpu6050_ok'] as bool?) ?? false,
+      ultrasonicOk: (diag['ultrasonic_ok'] as bool?) ?? false,
       triageCategory: triage['category']?.toString() ?? 'SAFE',
       triageLabel: triage['label']?.toString() ?? 'Nominal Environment',
       triageExtinguisher: triage['extinguisher']?.toString() ?? 'Standby',
@@ -401,6 +559,15 @@ class RoverTelemetry {
     int? waypoint,
     String? motorMode,
     bool? pumpActive,
+    bool? suppressArmed,
+    int? trimPwm,
+    int? speedScalePct,
+    bool? calibrated,
+    String? sensorsMlpLabel,
+    double? sensorsMlpConf,
+    String? slmAdvisory,
+    bool? evacuationActive,
+    String? evacuationRoute,
     String? aiLabel,
     double? visionScore,
     String? triageCategory,
@@ -431,8 +598,11 @@ class RoverTelemetry {
       earlySmolder: earlySmolder ?? this.earlySmolder,
       mq2V: (mq2Ratio ?? this.mq2Ratio) * 0.85,
       mq2Ratio: mq2Ratio ?? this.mq2Ratio,
+      mq2Ppm: mq2Ppm,
       mq135V: (mq135Ratio ?? this.mq135Ratio) * 0.85,
       mq135Ratio: mq135Ratio ?? this.mq135Ratio,
+      mq135Ppm: mq135Ppm,
+      mqHeating: mqHeating,
       flame: flame ?? this.flame,
       flameN: flameN ?? this.flameN,
       flameE: flameE ?? this.flameE,
@@ -452,9 +622,45 @@ class RoverTelemetry {
       motorMode: motorMode ?? this.motorMode,
       imuOk: imuOk,
       pumpActive: pumpActive ?? this.pumpActive,
+      pumpInterlocked: pumpInterlocked,
+      suppressArmed: suppressArmed ?? this.suppressArmed,
+      suppressActive: suppressActive,
+      invertLeft: invertLeft,
+      invertRight: invertRight,
+      trimPwm: trimPwm ?? this.trimPwm,
+      speedScalePct: speedScalePct ?? this.speedScalePct,
+      waypointCount: waypointCount,
+      autoRthLowBat: autoRthLowBat,
+      arenaWidth: arenaWidth,
+      arenaHeight: arenaHeight,
+      gridCols: gridCols,
+      gridRows: gridRows,
+      waypoints: waypoints,
+      occCells: occCells,
+      heatCells: heatCells,
+      rthPath: rthPath,
+      plumeActive: plumeActive,
+      plumeLabel: plumeLabel,
+      rescanWpIdx: rescanWpIdx,
+      rescanDueS: rescanDueS,
       aiSource: aiSource,
       aiLabel: aiLabel ?? this.aiLabel,
       visionScore: visionScore ?? this.visionScore,
+      inferenceMs: inferenceMs,
+      fusionMs: fusionMs,
+      calibrated: calibrated ?? this.calibrated,
+      cameraRotate180: cameraRotate180,
+      sensorsMlpLabel: sensorsMlpLabel ?? this.sensorsMlpLabel,
+      sensorsMlpConf: sensorsMlpConf ?? this.sensorsMlpConf,
+      sensorsMlpAvailable: sensorsMlpAvailable,
+      slmAdvisory: slmAdvisory ?? this.slmAdvisory,
+      evacuationActive: evacuationActive ?? this.evacuationActive,
+      evacuationRoute: evacuationRoute ?? this.evacuationRoute,
+      wireFaults: wireFaults,
+      oledOk: oledOk,
+      aht30Ok: aht30Ok,
+      mpu6050Ok: mpu6050Ok,
+      ultrasonicOk: ultrasonicOk,
       triageCategory: triageCategory ?? this.triageCategory,
       triageLabel: triageLabel ?? this.triageLabel,
       triageExtinguisher: triageExtinguisher ?? this.triageExtinguisher,
@@ -683,6 +889,18 @@ class RoverTelemetry {
       triageCategory: nextTriageCat,
       triageLabel: nextTriageLbl,
       triageExtinguisher: nextTriageExt,
+      sensorsMlpLabel: demoHazard == 'fire'
+          ? 'fire_confirmed'
+          : (demoHazard == 'smoke' || demoHazard == 'smolder_test' ? 'smoke_early' : 'normal'),
+      sensorsMlpConf: demoHazard == 'clear' ? 0.99 : 0.96,
+      slmAdvisory: demoHazard == 'fire'
+          ? '[$nextTriageCat] Deploy $nextTriageExt in $nextZone.'
+          : '',
+      evacuationActive: demoHazard == 'fire',
+      evacuationRoute: demoHazard == 'fire'
+          ? 'Evacuate opposite corridor away from $nextZone.'
+          : 'All corridors clear.',
+      speedScalePct: (nextSmolder || nextState == 'VERIFY') ? 65 : 100,
       brief: nextBrief,
       sirenActive: nextSiren,
       events: nextEvents.take(15).toList(),

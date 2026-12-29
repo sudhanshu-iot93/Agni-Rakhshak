@@ -16,12 +16,16 @@ class AppConfig:
 
     # Cloud & Beacon Integration
     firebase_db_url: str = os.getenv("AGNI_FIREBASE_URL", "").rstrip("/")
-    beacon_host: str = os.getenv("AGNI_BEACON_HOST", "")  # e.g. "192.168.43.55"
+    beacon_host: str = os.getenv("AGNI_BEACON_HOST", "")  # Auto-discovered via UDP 4210 or manual IP
+    beacon_udp_port: int = int(os.getenv("AGNI_BEACON_UDP_PORT", "4210"))
 
     # Camera & Edge Impulse AI ("auto" skips Qualcomm Venus codec nodes on UNO Q)
     camera_index: str = os.getenv("AGNI_CAMERA_INDEX", "auto")
+    camera_width: int = int(os.getenv("AGNI_CAMERA_WIDTH", "640"))
+    camera_height: int = int(os.getenv("AGNI_CAMERA_HEIGHT", "480"))
+    jpeg_quality: int = int(os.getenv("AGNI_JPEG_QUALITY", "76"))
     video_fps: int = 30
-    ai_vision_interval: int = 3  # Run vision AI every 3rd frame (~10 Hz) while streaming 30 FPS
+    ai_vision_interval: int = 3  # Background AI target rate (~10 Hz) decoupled from 30 FPS capture
     use_edge_impulse_vision: bool = True
     use_edge_impulse_sensors: bool = True
     vision_eim_path: str = os.getenv(
@@ -32,14 +36,22 @@ class AppConfig:
         "AGNI_SENSORS_EIM",
         os.path.join(os.path.dirname(__file__), "..", "models", "sensors.eim"),
     )
+    sensors_mlp_path: str = os.getenv(
+        "AGNI_SENSORS_MLP",
+        os.path.join(os.path.dirname(__file__), "..", "models", "sensors_mlp.json"),
+    )
+    slm_url: str = os.getenv("AGNI_SLM_URL", "").strip().rstrip("/")
     dataset_dir: str = os.getenv(
         "AGNI_DATASET_DIR",
         os.path.join(os.path.dirname(__file__), "..", "dataset"),
     )
 
-    # Arena Geometry (meters)
+    # Arena Geometry & Dynamic Patrol Waypoints (meters)
     arena_width_m: float = 4.0
     arena_height_m: float = 3.0
+    waypoints: list[list[float]] = field(
+        default_factory=lambda: [[1.0, 0.75], [3.0, 0.75], [3.0, 2.25], [1.0, 2.25]]
+    )
 
     # Multi-Sensor Baselines & Hazard Thresholds
     pm25_warn_ugm3: float = 110.0

@@ -48,7 +48,11 @@ AgniRakshak upgrades an existing 4WD EC rover chassis (L298N + IR Flame + Ultras
 3. **False-Alarm Reduction State Machine (Judging 6.1):**
    - `PATROL` → `VERIFY` (stops for ~1.5 s to cross-verify PM2.5 + MQ-2 + MQ-135 + IR Flame + AHT30 + Webcam/Edge Impulse) → `CONFIRMED_ALERT`.
 4. **Hardware-Safe 3.3V Integration on UNO Q:**
-   - Dedicated resistor dividers protect UNO Q's 3.3V pins (`A0–A5`, `ECHO`) from 5V sensor signals (`Sharp GP2Y1014`, `MQ-2`, `MQ-135`, `HC-SR04`), and PWM timers are separated (`TIM3` for L298N motors, `TIM4` for optional servo).
+   - Dedicated resistor dividers protect UNO Q's 3.3V pins (`A0–A5`, `ECHO`) from 5V sensor signals (`Sharp GP2Y1014`, `MQ-2`, `MQ-135`, `HC-SR04`), PWM timers stay separated (`TIM3` for L298N motors, `TIM4` for pan servo), and open-wire probes isolate disconnected IR channels safely.
+5. **Production Navigation, Safety & Operator Controls:**
+   - Real-time 2D ultrasonic occupancy grid + thermal plume heatmap + A\* obstacle-avoiding `RETURN_HOME`.
+   - Armed `MODE_SUPPRESS` nozzle sweep guarded by electrical-fire (`CO2 Only`) lockout, `900 ms` manual-drive deadman watchdog, hold-to-drive + `WASD` control, L/R wheel polarity swap, `180°` webcam flip, SQLite persisted configuration, and `Clear Logs`.
+   - UNO R4 Beacon automatically falls back to a `192.168.4.1` SoftAP setup portal (`AgniBeacon-Setup`) with `EEPROM` credential storage if venue Wi-Fi changes.
 
 ---
 

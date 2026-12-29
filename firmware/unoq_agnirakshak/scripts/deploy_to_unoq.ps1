@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if (-not (Test-Path $AdbPath)) { $AdbPath = "adb" }
 $AppRoot = Split-Path -Parent $PSScriptRoot
 $WebRoot = Join-Path (Split-Path -Parent (Split-Path -Parent $AppRoot)) "apps\web-dashboard"
 
@@ -24,11 +25,27 @@ Write-Host "=== 2. Checking Arduino UNO Q ADB connection ===" -ForegroundColor C
 & $AdbPath devices
 
 Write-Host "=== 3. Uploading Project AgniRakshak to $RemoteAppDir ===" -ForegroundColor Cyan
-& $AdbPath shell "mkdir -p $RemoteAppDir"
+& $AdbPath shell "mkdir -p $RemoteAppDir $RemoteAppDir/models /home/arduino/.arduino-bricks/ei-models"
 & $AdbPath push "$AppRoot\app.yaml" "$RemoteAppDir/app.yaml"
 & $AdbPath push "$AppRoot\sketch" "$RemoteAppDir/"
 & $AdbPath push "$AppRoot\python" "$RemoteAppDir/"
-& $AdbPath shell "rm -f $RemoteAppDir/python/agnirakshak_logs.db"
+if (Test-Path "$AppRoot\models\sensors_mlp.json") {
+    & $AdbPath push "$AppRoot\models\sensors_mlp.json" "$RemoteAppDir/models/sensors_mlp.json"
+}
+
+$VisionEim = Join-Path $AppRoot "models\vision.eim"
+if (Test-Path $VisionEim) {
+    Write-Host "=== 3b. Deploying vision.eim to UNO Q Edge Impulse Runner (:1338) ===" -ForegroundColor Cyan
+    & $AdbPath push $VisionEim "/home/arduino/.arduino-bricks/ei-models/vision.eim"
+    & $AdbPath shell "chmod +x /home/arduino/.arduino-bricks/ei-models/vision.eim && docker rm -f agni-ei-vision 2>/dev/null || true && docker run -d --name agni-ei-vision --restart unless-stopped -p 1338:1337 -v /home/arduino/.arduino-bricks/ei-models:/ei-models ghcr.io/arduino/app-bricks/ei-models-runner:0.12.1 --model-file /ei-models/vision.eim --run-http-server 1337 --dont-print-predictions"
+}
+
+$SensorsEim = Join-Path $AppRoot "models\sensors.eim"
+if (Test-Path $SensorsEim) {
+    Write-Host "=== 3c. Deploying sensors.eim to UNO Q Edge Impulse Runner (:1339) ===" -ForegroundColor Cyan
+    & $AdbPath push $SensorsEim "/home/arduino/.arduino-bricks/ei-models/sensors.eim"
+    & $AdbPath shell "chmod +x /home/arduino/.arduino-bricks/ei-models/sensors.eim && docker rm -f agni-ei-sensors 2>/dev/null || true && docker run -d --name agni-ei-sensors --restart unless-stopped -p 1339:1337 -v /home/arduino/.arduino-bricks/ei-models:/ei-models ghcr.io/arduino/app-bricks/ei-models-runner:0.12.1 --model-file /ei-models/sensors.eim --run-http-server 1337 --dont-print-predictions"
+}
 
 Write-Host "=== 4. Compiling & Starting App on UNO Q ===" -ForegroundColor Cyan
 & $AdbPath shell "arduino-app-cli app stop user:agnirakshak 2>/dev/null || true"

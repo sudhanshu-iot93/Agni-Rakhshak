@@ -76,8 +76,9 @@ Build these 4 quick resistor dividers on a mini perfboard/breadboard:
 | **`A3`** | Analog In (`3.3V max`) | **IR Flame — NORTH / Front (`AO`)** | Powered at **3.3V** (analog gives flame intensity) |
 | **`A4` (`D14`)** | Analog/Dig In (`3.3V`) | **IR Flame — EAST / Right (`AO`/`DO`)** | Powered at **3.3V** |
 | **`A5` (`D15`)** | Analog/Dig In (`3.3V`) | **IR Flame — SOUTH / Back (`AO`/`DO`)** | Powered at **3.3V** |
-| **`D20` (`SDA`)** | I²C Data (`3.3V`) | OLED (`0x3C`) + AHT30 (`0x38`) + MPU6050 (`0x68`) | Dedicated UNO Q `Wire` bus |
-| **`D21` (`SCL`)** | I²C Clock (`3.3V`) | OLED (`0x3C`) + AHT30 (`0x38`) + MPU6050 (`0x68`) | Pull-ups already on breakouts |
+| **`D20` (`SDA`)** | I²C Data (`3.3V`) | OLED (`0x3C`) + AHT30 (`0x38`) + MPU6050 (`0x68`) + Optional `PCF8574` (`0x20`) | Dedicated UNO Q `Wire` bus |
+| **`D21` (`SCL`)** | I²C Clock (`3.3V`) | OLED (`0x3C`) + AHT30 (`0x38`) + MPU6050 (`0x68`) + Optional `PCF8574` (`0x20`) | Pull-ups already on breakouts |
+| **Optional `PCF8574` (`0x20`)** | I²C Expander | `P0` = Pump/Suppression Relay (`LOW` active), `P1` = Hardware E-Stop / Pause switch (`P1` → `GND`) | Keeps `D0`/`D1` free for `arduino-router` |
 | **`USB-C`** | USB Host + PD | Powered USB-C Hub → **USB Webcam** | Streams live MJPEG (`/api/video_feed`) + Edge Impulse |
 
 ### L298N 4WD Motor Channel Pairing

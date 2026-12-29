@@ -10,11 +10,14 @@ Exposes:
 
 import argparse
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 import json
 import math
 import os
+import queue
 import socket
+import threading
 import time
 from typing import Any
 
@@ -49,6 +52,12 @@ class CommandRequest(BaseModel):
     auto_sweep: bool | None = None
     firebase_db_url: str | None = None
     beacon_host: str | None = None
+    waypoints: list[list[float]] | None = None
+    arena_width_m: float | None = None
+    arena_height_m: float | None = None
+    trim_pwm: int | None = None
+    invert_left: bool | None = None
+    invert_right: bool | None = None
 
 
 class SimHazardRequest(BaseModel):
@@ -56,21 +65,23 @@ class SimHazardRequest(BaseModel):
 
 
 class RoverSimulator:
-    """Realistic 4-zone autonomous waypoint patrol simulator for dry runs."""
-
-    WAYPOINTS = [(1.0, 0.75), (3.0, 0.75), (3.0, 2.25), (1.0, 2.25)]
+    """Realistic autonomous waypoint patrol simulator for dry runs."""
 
     def __init__(self, cfg: AppConfig) -> None:
         self._cfg = cfg
+        self.waypoints: list[list[float]] = [list(wp) for wp in cfg.waypoints]
         self.x = 0.65
         self.y = 0.65
         self.yaw = 15.0
-        self.wp_idx = 1
+        self.wp_idx = 1 if len(self.waypoints) > 1 else 0
         self.hazard_mode = "clear"
         self.manual_left = 0
         self.manual_right = 0
         self.pan_deg = 90
         self.auto_sweep = True
+        self.speed_scale_pct = 100
+        self.trim_pwm = 0
+        self.battery_v = 11.95
         self._tick = 0
         self._smolder_ticks = 0
         self._scan_bins = [120.0] * 7
@@ -93,27 +104,38 @@ class RoverSimulator:
     def step(self, mode: str, dt: float) -> dict[str, Any]:
         self._tick += 1
         left_pwm, right_pwm = 0, 0
-        if mode == "PATROL":
-            tx, ty = self.WAYPOINTS[self.wp_idx]
+        if mode in ("PATROL", "RETURN_HOME") and self.waypoints:
+            self.wp_idx = self.wp_idx % len(self.waypoints)
+            tx, ty = self.waypoints[self.wp_idx]
             dx, dy = tx - self.x, ty - self.y
             dist = math.hypot(dx, dy)
             if dist < 0.25:
-                self.wp_idx = (self.wp_idx + 1) % len(self.WAYPOINTS)
-                tx, ty = self.WAYPOINTS[self.wp_idx]
-                dx, dy = tx - self.x, ty - self.y
+                if mode == "RETURN_HOME":
+                    if self.wp_idx + 1 < len(self.waypoints):
+                        self.wp_idx += 1
+                        tx, ty = self.waypoints[self.wp_idx]
+                        dx, dy = tx - self.x, ty - self.y
+                else:
+                    self.wp_idx = (self.wp_idx + 1) % len(self.waypoints)
+                    tx, ty = self.waypoints[self.wp_idx]
+                    dx, dy = tx - self.x, ty - self.y
 
-            target_yaw = math.degrees(math.atan2(dy, dx))
-            err = ((target_yaw - self.yaw + 180.0) % 360.0) - 180.0
-            turn_cmd = max(-75.0, min(75.0, err * 1.4))
-            self.yaw = ((self.yaw + turn_cmd * dt + 180.0) % 360.0) - 180.0
-            base_spd = 155 if abs(err) < 35 else 105
-            left_pwm = int(max(-200, min(200, base_spd - err * 0.6)))
-            right_pwm = int(max(-200, min(200, base_spd + err * 0.6)))
+            if mode == "RETURN_HOME" and dist < 0.25 and self.wp_idx + 1 >= len(self.waypoints):
+                left_pwm, right_pwm = 0, 0
+            else:
+                target_yaw = math.degrees(math.atan2(dy, dx))
+                err = ((target_yaw - self.yaw + 180.0) % 360.0) - 180.0
+                turn_cmd = max(-75.0, min(75.0, err * 1.4))
+                self.yaw = ((self.yaw + turn_cmd * dt + 180.0) % 360.0) - 180.0
+                scale = max(0.6, min(1.25, self.speed_scale_pct / 100.0))
+                base_spd = (155 if abs(err) < 35 else 105) * scale
+                left_pwm = int(max(-200, min(200, base_spd - err * 0.6)))
+                right_pwm = int(max(-200, min(200, base_spd + err * 0.6)))
 
-            rad = math.radians(self.yaw)
-            speed_mps = 0.34 if abs(err) < 35 else 0.14
-            self.x = max(0.3, min(self._cfg.arena_width_m - 0.3, self.x + speed_mps * dt * math.cos(rad)))
-            self.y = max(0.3, min(self._cfg.arena_height_m - 0.3, self.y + speed_mps * dt * math.sin(rad)))
+                rad = math.radians(self.yaw)
+                speed_mps = (0.34 if abs(err) < 35 else 0.14) * scale
+                self.x = max(0.3, min(self._cfg.arena_width_m - 0.3, self.x + speed_mps * dt * math.cos(rad)))
+                self.y = max(0.3, min(self._cfg.arena_height_m - 0.3, self.y + speed_mps * dt * math.sin(rad)))
         elif mode == "MANUAL":
             left_pwm, right_pwm = self.manual_left, self.manual_right
             avg = (left_pwm + right_pwm) * 0.5 / 255.0
@@ -191,17 +213,25 @@ class RoverSimulator:
             "scan": list(self._scan_bins),
             "pan": self.pan_deg,
             "wp": self.wp_idx + 1,
-            "vbat": 11.95,
+            "vbat": round(self.battery_v, 2),
             "lpwm": left_pwm,
             "rpwm": right_pwm,
             "imu": 1,
+            "diag": 63,
         }
 
 
 class AgniRakshakRuntime:
     """Core runtime tying Bridge/Sim, AI fusion, Firebase, Beacon, and WebSockets."""
 
-    MODE_MAP = {"IDLE": 0, "PATROL": 1, "MANUAL": 2, "VERIFY": 3, "CONFIRMED_ALERT": 4}
+    MODE_MAP = {
+        "IDLE": 0,
+        "PATROL": 1,
+        "MANUAL": 2,
+        "VERIFY": 3,
+        "CONFIRMED_ALERT": 4,
+        "RETURN_HOME": 6,
+    }
 
     def __init__(self, cfg: AppConfig) -> None:
         self.cfg = cfg
@@ -215,9 +245,32 @@ class AgniRakshakRuntime:
         self.beacon_silenced = False
         self.last_ack_by = ""
         self.pump_active = False
+        self.pump_interlocked = False
         self.aruco_resets = 0
         self.last_aruco_id: int | None = None
         self._last_aruco_ts = 0.0
+        self._last_diag_mask = 0
+        self._last_fault_mask = 0
+        self._beacon_auto_discovered = False
+        self.trim_pwm = 0
+        self.speed_scale_pct = 100
+        self._last_speed_scale_sent = -1
+        self._last_clean_flag_sent: bool | None = None
+        self._auto_rth_triggered = False
+        self.auto_suppress_armed = False
+        self.suppress_active = False
+        self._suppress_started_at = 0.0
+        self._suppress_cooldown_until = 0.0
+        self._saved_patrol_waypoints: list[list[float]] | None = None
+        self._rescan_wp_idx: int | None = None
+        self._rescan_due_ts = 0.0
+        self.invert_left: bool = False
+        self.invert_right: bool = False
+        self._was_mcu_connected: bool = False
+        self._motor_test_until: float = 0.0
+        self._boot_ts: float = time.time()
+
+        self._load_persisted_settings()
 
         self.clients: set[WebSocket] = set()
         self.latest_state: dict[str, Any] = {}
@@ -229,6 +282,53 @@ class AgniRakshakRuntime:
         self._last_firebase_ts = 0.0
         self._last_cmd_poll_ts = 0.0
         self._last_step_ts = time.time()
+
+        # Non-blocking background queues so telemetry_loop never stalls on Wi-Fi/HTTP
+        self._net_running = False
+        self._net_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=24)
+        self._pending_fb_live: dict[str, Any] | None = None
+        self._fb_lock = threading.Lock()
+        self._net_thread: threading.Thread | None = None
+        self._udp_thread: threading.Thread | None = None
+
+    def _load_persisted_settings(self) -> None:
+        saved = self.storage.load_all_settings()
+        if not saved:
+            return
+        if "trim_pwm" in saved:
+            self.trim_pwm = max(-40, min(40, int(saved["trim_pwm"])))
+            self.sim.trim_pwm = self.trim_pwm
+        if "invert_left" in saved:
+            self.invert_left = bool(saved["invert_left"])
+        if "invert_right" in saved:
+            self.invert_right = bool(saved["invert_right"])
+        if "camera_rotate_180" in saved:
+            self.ai.camera_rotate_180 = bool(saved["camera_rotate_180"])
+        if "firebase_db_url" in saved:
+            self.cfg.firebase_db_url = str(saved["firebase_db_url"]).rstrip("/")
+        if "beacon_host" in saved:
+            self.cfg.beacon_host = str(saved["beacon_host"]).strip()
+        if "auto_suppress_armed" in saved:
+            self.auto_suppress_armed = bool(saved["auto_suppress_armed"])
+        if "calibration" in saved and isinstance(saved["calibration"], dict):
+            cal = saved["calibration"]
+            self.ai.bg_orange_baseline = float(cal.get("bg_orange_baseline", 0.0))
+            self.ai.pm25_baseline_offset = float(cal.get("pm25_baseline_offset", 0.0))
+            self.ai.calibrated_at = float(cal.get("calibrated_at", 0.0))
+        if "waypoints" in saved or "arena_width_m" in saved or "arena_height_m" in saved:
+            self.loc.set_arena(
+                width_m=saved.get("arena_width_m"),
+                height_m=saved.get("arena_height_m"),
+                waypoints=saved.get("waypoints"),
+            )
+            self.sim.waypoints = [list(wp) for wp in self.loc.waypoints]
+
+    def _sync_settings_to_mcu(self) -> None:
+        self._send_mcu_call("set_trim", self.trim_pwm)
+        self._send_mcu_call("set_motor_invert", -1 if self.invert_left else 1, -1 if self.invert_right else 1)
+        self._send_mcu_call("set_arena", self.cfg.arena_width_m, self.cfg.arena_height_m)
+        wp_csv = ";".join(f"{wp[0]:.2f},{wp[1]:.2f}" for wp in self.loc.waypoints[:6])
+        self._send_mcu_call("set_waypoints", wp_csv)
 
     @staticmethod
     def _detect_lan_ip() -> str:
@@ -287,6 +387,8 @@ class AgniRakshakRuntime:
                     "lpwm": int(float(p[30])),
                     "rpwm": int(float(p[31])),
                     "imu": int(float(p[32])),
+                    "diag": int(float(p[33])) if len(p) >= 34 else 0,
+                    "fault": int(float(p[34])) if len(p) >= 35 else 0,
                 }
         return None
 
@@ -320,15 +422,95 @@ class AgniRakshakRuntime:
         except Exception:
             pass
 
-    def _send_mcu_alert(self, active: bool, level: int = 1) -> None:
+    def _send_mcu_call(self, fn: str, *args: Any) -> None:
         if self.cfg.simulate or not BRIDGE_AVAILABLE:
             return
         try:
-            RouterBridge.call("set_alert", 1 if active else 0, level)
+            RouterBridge.call(fn, *args)
         except Exception:
             pass
 
-    def _push_beacon(self, active: bool, summary: str = "", zone: str = "") -> None:
+    def _send_mcu_alert(self, active: bool, level: int = 1) -> None:
+        self._send_mcu_call("set_alert", 1 if active else 0, level)
+
+    def start_background_services(self) -> None:
+        if self._net_running:
+            return
+        self._net_running = True
+
+        def _net_worker() -> None:
+            while self._net_running:
+                try:
+                    kind, data = self._net_queue.get(timeout=0.35)
+                except queue.Empty:
+                    kind, data = None, None
+
+                if kind == "beacon":
+                    self._send_beacon_http(**data)
+                elif kind == "slm":
+                    self.ai.slm_advisory = self.ai.advisor.query_slm_advisory(
+                        hazard_type=data["hazard_type"],
+                        zone=data["zone"],
+                        sensors=data["sensors"],
+                        triage=data["triage"],
+                        confidence=data["confidence"],
+                        slm_url=self.cfg.slm_url,
+                    )
+                elif kind == "fb_alert" and self.cfg.firebase_db_url:
+                    try:
+                        requests.post(f"{self.cfg.firebase_db_url}/agnirakshak/alerts.json", json=data, timeout=1.5)
+                    except Exception:
+                        pass
+                elif kind == "fb_poll" and self.cfg.firebase_db_url:
+                    self._poll_firebase_commands_sync()
+
+                fb_payload = None
+                with self._fb_lock:
+                    if self._pending_fb_live is not None:
+                        fb_payload = self._pending_fb_live
+                        self._pending_fb_live = None
+                if fb_payload is not None and self.cfg.firebase_db_url:
+                    try:
+                        requests.put(f"{self.cfg.firebase_db_url}/agnirakshak/live.json", json=fb_payload, timeout=1.5)
+                    except Exception:
+                        pass
+
+        def _udp_beacon_listener() -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.settimeout(1.0)
+            try:
+                sock.bind(("0.0.0.0", self.cfg.beacon_udp_port))
+            except Exception:
+                sock.close()
+                return
+            while self._net_running:
+                try:
+                    msg, addr = sock.recvfrom(256)
+                    if msg.startswith(b"AGNI_BEACON"):
+                        sender_ip = addr[0]
+                        if not self.cfg.beacon_host or self._beacon_auto_discovered:
+                            if self.cfg.beacon_host != sender_ip:
+                                self.cfg.beacon_host = sender_ip
+                                self._beacon_auto_discovered = True
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+            sock.close()
+
+        self._net_thread = threading.Thread(target=_net_worker, daemon=True)
+        self._udp_thread = threading.Thread(target=_udp_beacon_listener, daemon=True)
+        self._net_thread.start()
+        self._udp_thread.start()
+
+    def _enqueue_net(self, kind: str, data: Any) -> None:
+        try:
+            self._net_queue.put_nowait((kind, data))
+        except queue.Full:
+            pass
+
+    def _send_beacon_http(self, active: bool, summary: str = "", zone: str = "") -> None:
         if not self.cfg.beacon_host:
             return
         url = f"http://{self.cfg.beacon_host}/{'alert' if active else 'clear'}"
@@ -341,31 +523,25 @@ class AgniRakshakRuntime:
         except Exception:
             pass
 
+    def _push_beacon(self, active: bool, summary: str = "", zone: str = "") -> None:
+        if self.cfg.beacon_host:
+            self._enqueue_net("beacon", {"active": active, "summary": summary, "zone": zone})
+
     def _sync_firebase_live(self, state: dict[str, Any]) -> None:
         if not self.cfg.firebase_db_url:
             return
-        try:
-            requests.put(
-                f"{self.cfg.firebase_db_url}/agnirakshak/live.json",
-                json=state,
-                timeout=1.5,
-            )
-        except Exception:
-            pass
+        with self._fb_lock:
+            self._pending_fb_live = state
 
     def _push_firebase_alert(self, alert_obj: dict[str, Any]) -> None:
-        if not self.cfg.firebase_db_url:
-            return
-        try:
-            requests.post(
-                f"{self.cfg.firebase_db_url}/agnirakshak/alerts.json",
-                json=alert_obj,
-                timeout=1.5,
-            )
-        except Exception:
-            pass
+        if self.cfg.firebase_db_url:
+            self._enqueue_net("fb_alert", alert_obj)
 
     def _poll_firebase_commands(self) -> None:
+        if self.cfg.firebase_db_url:
+            self._enqueue_net("fb_poll", None)
+
+    def _poll_firebase_commands_sync(self) -> None:
         if not self.cfg.firebase_db_url:
             return
         try:
@@ -391,9 +567,21 @@ class AgniRakshakRuntime:
         action = cmd.action.lower()
         if action == "patrol":
             self.requested_mode = "PATROL"
+            self._auto_rth_triggered = False
+            self.suppress_active = False
+            self._send_mcu_call("set_suppress", 0)
+            if self._saved_patrol_waypoints:
+                self.loc.set_arena(waypoints=self._saved_patrol_waypoints)
+                self.sim.waypoints = [list(wp) for wp in self.loc.waypoints]
+                self.sim.wp_idx = 0
+                wp_csv = ";".join(f"{wp[0]:.2f},{wp[1]:.2f}" for wp in self.loc.waypoints[:6])
+                self._send_mcu_call("set_waypoints", wp_csv)
+                self._saved_patrol_waypoints = None
+            self.loc.rth_path = []
             self.ai.clear_alert()
             self._send_mcu_mode("PATROL")
             self._send_mcu_alert(False, 0)
+            self._send_mcu_call("set_speed_scale", 100)
         elif action == "pause":
             self.requested_mode = "IDLE"
             self.ai.state = "IDLE"
@@ -440,13 +628,102 @@ class AgniRakshakRuntime:
                     RouterBridge.call("reset_pose")
                 except Exception:
                     pass
+        elif action == "return_home":
+            self._saved_patrol_waypoints = [list(wp) for wp in self.loc.waypoints]
+            rth_path = self.loc.plan_safe_return(self.sim.x, self.sim.y)
+            self.sim.waypoints = [list(wp) for wp in rth_path]
+            self.sim.wp_idx = 0
+            wp_csv = ";".join(f"{wp[0]:.2f},{wp[1]:.2f}" for wp in rth_path[:6])
+            self._send_mcu_call("set_waypoints", wp_csv)
+            self.requested_mode = "RETURN_HOME"
+            self.suppress_active = False
+            self._send_mcu_call("set_suppress", 0)
+            self.ai.clear_alert()
+            self.ai.state = "RETURN_HOME"
+            self._send_mcu_mode("RETURN_HOME")
+            self._send_mcu_alert(False, 0)
+        elif action == "arm_suppression":
+            val = str(cmd.value or "").strip().lower()
+            if val in ("1", "true", "on", "yes"):
+                self.auto_suppress_armed = True
+            elif val in ("0", "false", "off", "no"):
+                self.auto_suppress_armed = False
+            else:
+                self.auto_suppress_armed = not self.auto_suppress_armed
+            if not self.auto_suppress_armed and self.suppress_active:
+                self.suppress_active = False
+                self.pump_active = False
+                self._send_mcu_call("set_suppress", 0)
+            self.storage.save_setting("auto_suppress_armed", self.auto_suppress_armed)
+        elif action == "calibrate":
+            cur_pm = float((self.latest_state.get("sensors") or {}).get("pm25", 0.0))
+            cal = self.ai.calibrate_environment(pm25=cur_pm)
+            self.storage.save_setting("calibration", cal)
+            self._send_mcu_call("notify_clean", 1)
+            return {"ok": True, "action": action, "calibration": cal, "mode": self.requested_mode}
+        elif action == "rotate_camera":
+            self.ai.camera_rotate_180 = not self.ai.camera_rotate_180
+            self.storage.save_setting("camera_rotate_180", self.ai.camera_rotate_180)
+            return {"ok": True, "action": action, "camera_rotate_180": self.ai.camera_rotate_180}
+        elif action == "set_motor_invert":
+            if cmd.invert_left is not None:
+                self.invert_left = bool(cmd.invert_left)
+            if cmd.invert_right is not None:
+                self.invert_right = bool(cmd.invert_right)
+            self.storage.save_setting("invert_left", self.invert_left)
+            self.storage.save_setting("invert_right", self.invert_right)
+            self._send_mcu_call("set_motor_invert", -1 if self.invert_left else 1, -1 if self.invert_right else 1)
+        elif action == "test_motor":
+            side = (cmd.value or "both").lower()
+            lp = 145 if side in ("left", "both") else 0
+            rp = 145 if side in ("right", "both") else 0
+            self.requested_mode = "MANUAL"
+            self.ai.state = "MANUAL"
+            self.sim.manual_left = lp
+            self.sim.manual_right = rp
+            self._motor_test_until = time.time() + 0.70
+            self._send_mcu_mode("MANUAL")
+            self._send_mcu_call("set_drive", lp, rp)
+        elif action == "clear_logs":
+            counts = self.storage.clear_logs()
+            self.loc.hazards.clear()
+            return {"ok": True, "action": action, **counts}
+        elif action == "toggle_hud":
+            self.ai.hud_enabled = not self.ai.hud_enabled
+        elif action == "set_trim":
+            trim = max(-40, min(40, int(cmd.trim_pwm or 0)))
+            self.trim_pwm = trim
+            self.sim.trim_pwm = trim
+            self.storage.save_setting("trim_pwm", trim)
+            self._send_mcu_call("set_trim", trim)
+        elif action == "set_waypoints":
+            self.loc.set_arena(
+                width_m=cmd.arena_width_m,
+                height_m=cmd.arena_height_m,
+                waypoints=cmd.waypoints,
+            )
+            self.sim.waypoints = [list(wp) for wp in self.loc.waypoints]
+            self.sim.wp_idx = 0
+            self.storage.save_setting("arena_width_m", self.cfg.arena_width_m)
+            self.storage.save_setting("arena_height_m", self.cfg.arena_height_m)
+            self.storage.save_setting("waypoints", self.loc.waypoints)
+            if cmd.arena_width_m is not None or cmd.arena_height_m is not None:
+                self._send_mcu_call("set_arena", self.cfg.arena_width_m, self.cfg.arena_height_m)
+            wp_csv = ";".join(f"{wp[0]:.2f},{wp[1]:.2f}" for wp in self.loc.waypoints[:6])
+            self._send_mcu_call("set_waypoints", wp_csv)
         elif action == "dry_pump":
+            triage_cat = (self.latest_state.get("ai", {}).get("triage", {}) or {}).get("category", "")
+            if not self.pump_active and triage_cat == "ELECTRICAL_OVERHEAT":
+                self.pump_interlocked = True
+                return {
+                    "ok": False,
+                    "interlocked": True,
+                    "reason": "CO2 Only - Water Lockout engaged on Electrical Overheat hazard",
+                    "mode": self.requested_mode,
+                }
+            self.pump_interlocked = False
             self.pump_active = not self.pump_active
-            if not self.cfg.simulate and BRIDGE_AVAILABLE:
-                try:
-                    RouterBridge.call("set_pump", 1 if self.pump_active else 0)
-                except Exception:
-                    pass
+            self._send_mcu_call("set_pump", 1 if self.pump_active else 0)
         elif action == "set_pan":
             if cmd.pan_deg is not None:
                 self.sim.pan_deg = max(0, min(180, cmd.pan_deg))
@@ -455,22 +732,30 @@ class AgniRakshakRuntime:
             if self.latest_state and "motors" in self.latest_state:
                 self.latest_state["motors"]["pan_deg"] = self.sim.pan_deg
                 self.latest_state["motors"]["auto_sweep"] = self.sim.auto_sweep
-            if not self.cfg.simulate and BRIDGE_AVAILABLE:
-                try:
-                    RouterBridge.call(
-                        "set_pan",
-                        self.sim.pan_deg,
-                        1 if self.sim.auto_sweep else 0,
-                    )
-                except Exception:
-                    pass
+            self._send_mcu_call("set_pan", self.sim.pan_deg, 1 if self.sim.auto_sweep else 0)
         elif action == "update_settings":
             if cmd.firebase_db_url is not None:
                 self.cfg.firebase_db_url = cmd.firebase_db_url.rstrip("/")
+                self.storage.save_setting("firebase_db_url", self.cfg.firebase_db_url)
             if cmd.beacon_host is not None:
                 self.cfg.beacon_host = cmd.beacon_host.strip()
+                self.storage.save_setting("beacon_host", self.cfg.beacon_host)
 
         return {"ok": True, "action": action, "mode": self.requested_mode}
+
+    @staticmethod
+    def _decode_faults(mask: int) -> list[str]:
+        names = [
+            "IR_N_OPEN",
+            "IR_E_OPEN",
+            "IR_S_OPEN",
+            "IR_W_FAULT",
+            "SHARP_PM25_RAIL",
+            "MQ2_RAIL",
+            "MQ135_RAIL",
+            "ULTRASONIC_TIMEOUT",
+        ]
+        return [names[i] for i in range(len(names)) if (mask & (1 << i))]
 
     def step_once(self) -> dict[str, Any]:
         now = time.time()
@@ -479,23 +764,39 @@ class AgniRakshakRuntime:
 
         raw = self._call_mcu_telemetry()
         self.mcu_connected = raw is not None
+        if self.mcu_connected and not self._was_mcu_connected:
+            self._sync_settings_to_mcu()
+        self._was_mcu_connected = self.mcu_connected
         mcu_warming_up = bool(raw is not None and raw.get("mode") == 5)
         if self.mcu_connected:
             self._push_lan_ip_to_mcu()
+        if self._motor_test_until > 0.0 and now >= self._motor_test_until:
+            self._motor_test_until = 0.0
+            self.sim.manual_left = 0
+            self.sim.manual_right = 0
+            self._send_mcu_call("set_drive", 0, 0)
         if raw is None:
             raw = self.sim.step(self.ai.state if self.ai.state != "IDLE" else self.requested_mode, dt)
+        self._last_diag_mask = int(raw.get("diag", 0))
+        self._last_fault_mask = int(raw.get("fault", 0))
 
         mq2_base = max(0.1, float(raw.get("mq2_b", self.cfg.mq2_baseline_v)))
         mq135_base = max(0.1, float(raw.get("mq135_b", self.cfg.mq135_baseline_v)))
         mq2_ratio = round(raw["mq2_v"] / mq2_base, 2)
         mq135_ratio = round(raw["mq135_v"] / mq135_base, 2)
+        mq2_ppm = int(round(max(0.0, (mq2_ratio - 1.0) * 420.0)))
+        mq135_ppm = int(round(max(0.0, (mq135_ratio - 1.0) * 180.0)))
+        mq_heating = bool((now - self._boot_ts) < 25.0)
 
         sensors = {
             "pm25": round(raw["pm25"], 1),
             "mq2_v": round(raw["mq2_v"], 2),
             "mq2_ratio": mq2_ratio,
+            "mq2_ppm": mq2_ppm,
             "mq135_v": round(raw["mq135_v"], 2),
             "mq135_ratio": mq135_ratio,
+            "mq135_ppm": mq135_ppm,
+            "mq_heating": mq_heating,
             "flame": round(raw["flame"], 3),
             "flame_dirs": {
                 "N": round(raw.get("fn", raw["flame"]), 2),
@@ -534,6 +835,128 @@ class AgniRakshakRuntime:
         rate_of_rise = fusion.get("rate_of_rise", {})
         triage = fusion.get("triage", {})
 
+        self.ai.update_hud_meta(
+            pan_deg=int(raw.get("pan", self.sim.pan_deg)),
+            state=fusion["state"],
+            zone=pose["zone"],
+            us_cm=sensors["ultrasonic_cm"],
+        )
+
+        # Visual Flame Azimuth Servoing during active verification
+        if fusion["state"] == "VERIFY" and vision.get("score", 0.0) >= 0.35:
+            self._send_mcu_call("set_target_offset", float(fusion.get("vision_x_offset", 0.0)))
+
+        # Adaptive cruise scaling (slow steady probe on early smolder / verify)
+        target_spd = 65 if (rate_of_rise.get("early_smolder") or fusion["state"] == "VERIFY") else 100
+        if target_spd != self._last_speed_scale_sent:
+            self._last_speed_scale_sent = target_spd
+            self.speed_scale_pct = target_spd
+            self.sim.speed_scale_pct = target_spd
+            self._send_mcu_call("set_speed_scale", target_spd)
+
+        # Calm clean-air signal for MOX baseline drift adaptation
+        is_calm = bool(
+            fusion["state"] == "PATROL"
+            and fusion["confidence"] < 0.20
+            and not rate_of_rise.get("early_smolder")
+        )
+        if is_calm != self._last_clean_flag_sent:
+            self._last_clean_flag_sent = is_calm
+            self._send_mcu_call("notify_clean", 1 if is_calm else 0)
+
+        # Priority Zone Re-Scan scheduler: revisit smoldering spots 18s after verify clears
+        if rate_of_rise.get("early_smolder") and fusion["state"] == "VERIFY":
+            nearest_wp = self.loc.nearest_waypoint_idx(pose["x"], pose["y"])
+            self._rescan_wp_idx = nearest_wp
+            self._rescan_due_ts = now + 18.0
+            self.loc.priority_rescan = {"wp_idx": nearest_wp + 1, "zone": pose["zone"], "due_in_s": 18}
+        elif self._rescan_wp_idx is not None:
+            if now >= self._rescan_due_ts and self.requested_mode == "PATROL" and fusion["state"] == "PATROL":
+                self.sim.wp_idx = self._rescan_wp_idx % max(1, len(self.loc.waypoints))
+                self._send_mcu_call("set_waypoint_idx", self._rescan_wp_idx)
+                self._rescan_wp_idx = None
+                self.loc.priority_rescan = None
+            elif self.loc.priority_rescan is not None:
+                self.loc.priority_rescan["due_in_s"] = max(0, int(round(self._rescan_due_ts - now)))
+
+        # Auto Low-Battery Return-to-Home when wired 3S Li-Ion pack drops below 10.3V
+        if (
+            0.5 < sensors["battery_v"] < 10.3
+            and not self._auto_rth_triggered
+            and self.requested_mode == "PATROL"
+            and fusion["state"] != "CONFIRMED_ALERT"
+        ):
+            self._auto_rth_triggered = True
+            self._saved_patrol_waypoints = [list(wp) for wp in self.loc.waypoints]
+            rth_path = self.loc.plan_safe_return(pose["x"], pose["y"])
+            self.sim.waypoints = [list(wp) for wp in rth_path]
+            self.sim.wp_idx = 0
+            wp_csv = ";".join(f"{wp[0]:.2f},{wp[1]:.2f}" for wp in rth_path[:6])
+            self._send_mcu_call("set_waypoints", wp_csv)
+            self.requested_mode = "RETURN_HOME"
+            self.ai.state = "RETURN_HOME"
+            self._send_mcu_mode("RETURN_HOME")
+            self.storage.record_event(
+                event_type="POWER_RTH",
+                hazard_type="LOW_BATTERY",
+                triage_category="SYSTEM",
+                zone=pose["zone"],
+                x=pose["x"],
+                y=pose["y"],
+                confidence=1.0,
+                pm25=sensors["pm25"],
+                mq2_ratio=mq2_ratio,
+                mq135_ratio=mq135_ratio,
+                flame=sensors["flame"],
+                temp_c=sensors["temp_c"],
+                summary=f"Auto A* Return-to-Home triggered at {sensors['battery_v']:.2f}V (<10.3V).",
+            )
+
+        # Auto safety lockout if Electrical Overheat fires while pump was active
+        if triage.get("category") == "ELECTRICAL_OVERHEAT":
+            self.pump_interlocked = True
+            if self.pump_active or self.suppress_active:
+                self.pump_active = False
+                self.suppress_active = False
+                self._send_mcu_call("set_suppress", 0)
+        elif fusion["hazard_level"] == "NONE":
+            self.pump_interlocked = False
+
+        # Armed Autonomous Approach, Nozzle Sweep & Suppression (blocked on Electrical fires)
+        if (
+            self.auto_suppress_armed
+            and fusion["state"] == "CONFIRMED_ALERT"
+            and triage.get("category") != "ELECTRICAL_OVERHEAT"
+            and not self.suppress_active
+            and now >= self._suppress_cooldown_until
+        ):
+            self.suppress_active = True
+            self.pump_active = True
+            self._suppress_started_at = now
+            self._send_mcu_call("set_suppress", 1)
+            self.storage.record_event(
+                event_type="SUPPRESSION",
+                hazard_type=fusion["hazard_type"],
+                triage_category=triage.get("category", ""),
+                zone=pose["zone"],
+                x=pose["x"],
+                y=pose["y"],
+                confidence=fusion["confidence"],
+                pm25=sensors["pm25"],
+                mq2_ratio=mq2_ratio,
+                mq135_ratio=mq135_ratio,
+                flame=sensors["flame"],
+                temp_c=sensors["temp_c"],
+                summary=f"Armed autonomous nozzle sweep activated in {pose['zone']} (3.8s pulse).",
+            )
+        elif self.suppress_active and (
+            (now - self._suppress_started_at) >= 4.0 or fusion["state"] != "CONFIRMED_ALERT"
+        ):
+            self.suppress_active = False
+            self.pump_active = False
+            self._suppress_cooldown_until = now + 15.0
+            self._send_mcu_call("set_suppress", 0)
+
         # Sync state down to MCU cleanly
         if not mcu_warming_up and fusion["state"] in ("VERIFY", "CONFIRMED_ALERT"):
             self._send_mcu_mode(fusion["state"])
@@ -563,9 +986,13 @@ class AgniRakshakRuntime:
             brief = self.ai.advisor.generate_responder_brief(
                 fusion["hazard_type"], pose["zone"], sensors, rate_of_rise
             )
+            hx, hy = self.loc.project_hazard_pose(
+                pose["x"], pose["y"], pose["yaw"], int(raw.get("pan", 90)), sensors["ultrasonic_cm"]
+            )
+            hzone = self.loc.resolve_zone(hx, hy)
             self.loc.add_hazard_pin(
-                x=pose["x"],
-                y=pose["y"],
+                x=hx,
+                y=hy,
                 hazard_type=fusion["hazard_type"],
                 confidence=fusion["confidence"],
                 summary=brief,
@@ -574,9 +1001,9 @@ class AgniRakshakRuntime:
                 event_type="ALERT",
                 hazard_type=fusion["hazard_type"],
                 triage_category=triage.get("category", ""),
-                zone=pose["zone"],
-                x=pose["x"],
-                y=pose["y"],
+                zone=hzone,
+                x=hx,
+                y=hy,
                 confidence=fusion["confidence"],
                 pm25=sensors["pm25"],
                 mq2_ratio=mq2_ratio,
@@ -589,8 +1016,18 @@ class AgniRakshakRuntime:
             self.beacon_siren_active = True
             self.beacon_silenced = False
             self._send_mcu_alert(True, 2)
-            self._push_beacon(True, brief, pose["zone"])
+            self._push_beacon(True, brief, hzone)
             self._push_firebase_alert(event_obj)
+            self._enqueue_net(
+                "slm",
+                {
+                    "hazard_type": fusion["hazard_type"],
+                    "zone": hzone,
+                    "sensors": sensors,
+                    "triage": triage,
+                    "confidence": fusion["confidence"],
+                },
+            )
 
         scan_angles = [35, 53, 71, 89, 107, 125, 143]
         raw_scan = raw.get("scan") or [sensors["ultrasonic_cm"]] * 7
@@ -598,12 +1035,19 @@ class AgniRakshakRuntime:
             {"angle": scan_angles[i], "cm": round(float(raw_scan[i]), 1)}
             for i in range(min(7, len(raw_scan)))
         ]
+        self.loc.update_occupancy(pose["x"], pose["y"], pose["yaw"], sonar_scan)
+        self.loc.update_heatmap(pose["x"], pose["y"], sensors)
+        evacuation = self.ai.advisor.recommend_evacuation(
+            pose["zone"], fusion["hazard_type"] if fusion["hazard_level"] != "NONE" else "NONE"
+        )
 
         payload = {
             "timestamp": round(now, 2),
             "simulated": self.cfg.simulate or not self.mcu_connected,
             "mcu_connected": self.mcu_connected,
             "camera_device": self.ai.camera_device_label,
+            "camera_fps": self.ai.camera_fps,
+            "hud_enabled": self.ai.hud_enabled,
             "lan_ip": self.lan_ip,
             "state": fusion["state"],
             "hazard_level": fusion["hazard_level"],
@@ -617,6 +1061,13 @@ class AgniRakshakRuntime:
             },
             "sonar_scan": sonar_scan,
             "hazards": self.loc.hazards,
+            "arena": {
+                "width_m": self.cfg.arena_width_m,
+                "height_m": self.cfg.arena_height_m,
+                "waypoints": self.loc.waypoints,
+                **self.loc.get_map_overlays(),
+            },
+            "rescan_pending": self.loc.priority_rescan,
             "sensors": sensors,
             "rate_of_rise": rate_of_rise,
             "motors": {
@@ -625,15 +1076,43 @@ class AgniRakshakRuntime:
                 "pan_deg": raw.get("pan", self.sim.pan_deg),
                 "auto_sweep": self.sim.auto_sweep,
                 "waypoint": raw.get("wp", self.sim.wp_idx + 1),
+                "waypoint_count": len(self.loc.waypoints),
                 "mode": self.requested_mode,
                 "imu_ok": bool(raw["imu"]),
                 "pump_active": self.pump_active,
+                "pump_interlocked": self.pump_interlocked,
+                "suppress_armed": self.auto_suppress_armed,
+                "suppress_active": self.suppress_active,
+                "invert_left": self.invert_left,
+                "invert_right": self.invert_right,
+                "trim_pwm": self.trim_pwm,
+                "speed_scale_pct": self.speed_scale_pct,
+                "auto_rth_low_bat": self._auto_rth_triggered,
+            },
+            "diagnostics": {
+                "oled_ok": bool(self._last_diag_mask & 1),
+                "aht30_ok": bool(self._last_diag_mask & 2),
+                "mpu6050_ok": bool(self._last_diag_mask & 4),
+                "mlx90614_ok": bool(self._last_diag_mask & 8),
+                "ina219_ok": bool(self._last_diag_mask & 16),
+                "ultrasonic_ok": bool(self._last_diag_mask & 32),
+                "fault_mask": self._last_fault_mask,
+                "faults": self._decode_faults(self._last_fault_mask),
+                "beacon_auto_discovered": self._beacon_auto_discovered,
             },
             "ai": {
                 "source": fusion["ai_source"],
                 "label": vision["label"],
                 "vision_score": vision["score"],
+                "vision_x_offset": fusion.get("vision_x_offset", 0.0),
+                "inference_ms": fusion.get("inference_ms", 0.0),
+                "fusion_ms": fusion.get("fusion_ms", 0.0),
+                "calibrated": fusion.get("calibrated", False),
+                "camera_rotate_180": self.ai.camera_rotate_180,
                 "triage": triage,
+                "evacuation": evacuation,
+                "sensors_mlp": fusion.get("sensors_mlp", {}),
+                "slm_advisory": fusion.get("slm_advisory", {}),
                 "brief": self.ai.advisor.generate_responder_brief(
                     fusion["hazard_type"] if fusion["hazard_level"] != "NONE" else "NONE",
                     pose["zone"],
@@ -674,6 +1153,7 @@ runtime = AgniRakshakRuntime(cfg)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     runtime.ai.start_video_worker()
+    runtime.start_background_services()
 
     async def telemetry_loop() -> None:
         while True:
@@ -694,6 +1174,7 @@ async def lifespan(_app: FastAPI):
     finally:
         task.cancel()
         runtime.ai._video_running = False
+        runtime._net_running = False
 
 
 app = FastAPI(title="Project AgniRakshak API", version="1.0.0", lifespan=lifespan)
@@ -725,13 +1206,81 @@ def get_health() -> dict[str, Any]:
         "bridge_available": BRIDGE_AVAILABLE,
         "mcu_connected": runtime.mcu_connected,
         "camera_device": runtime.ai.camera_device_label,
+        "camera_fps": runtime.ai.camera_fps,
+        "hud_enabled": runtime.ai.hud_enabled,
         "edge_impulse_vision": bool(runtime.ai._vision_runner or runtime.ai._vision_http_url),
-        "edge_impulse_sensors": bool(runtime.ai._sensor_runner or runtime.ai._sensor_http_url),
+        "edge_impulse_sensors": bool(runtime.ai._sensor_runner or runtime.ai._sensor_http_url or runtime.ai._sensors_mlp),
+        "sensors_mlp_available": bool(runtime.ai._sensors_mlp is not None),
+        "slm_configured": bool(runtime.cfg.slm_url),
         "vision_http_url": runtime.ai._vision_http_url,
         "lan_ip": runtime.lan_ip,
         "firebase_configured": bool(runtime.cfg.firebase_db_url),
         "beacon_host": runtime.cfg.beacon_host,
+        "beacon_auto_discovered": runtime._beacon_auto_discovered,
     }
+
+
+@app.get("/api/preflight")
+def get_preflight() -> dict[str, Any]:
+    """Judge-ready pre-run self-diagnostic across MCU, sensors, camera, AI, and alerts."""
+    diag = runtime._last_diag_mask
+    return {
+        "mcu_bridge": runtime.mcu_connected or runtime.cfg.simulate,
+        "camera_live": ("No USB" not in runtime.ai.camera_device_label) or runtime.cfg.simulate,
+        "camera_fps": runtime.ai.camera_fps,
+        "edge_impulse_vision": bool(runtime.ai._vision_runner or runtime.ai._vision_http_url),
+        "edge_impulse_sensors": bool(runtime.ai._sensor_runner or runtime.ai._sensor_http_url or runtime.ai._sensors_mlp),
+        "sensors_mlp_available": bool(runtime.ai._sensors_mlp is not None),
+        "slm_configured": bool(runtime.cfg.slm_url),
+        "calibrated": runtime.ai.calibrated_at > 0.0,
+        "inference_ms": runtime.ai.inference_ms,
+        "fusion_ms": runtime.ai.fusion_ms,
+        "faults": runtime._decode_faults(runtime._last_fault_mask),
+        "oled_ok": bool(diag & 1),
+        "aht30_ok": bool(diag & 2),
+        "mpu6050_ok": bool(diag & 4),
+        "mlx90614_ok": bool(diag & 8),
+        "ina219_ok": bool(diag & 16),
+        "ultrasonic_ok": bool(diag & 32),
+        "beacon_linked": bool(runtime.cfg.beacon_host),
+        "firebase_linked": bool(runtime.cfg.firebase_db_url),
+    }
+
+
+@app.get("/api/replay")
+def get_mission_replay(limit: int = 160) -> dict[str, Any]:
+    """Return time-ordered pose, sensor history, and incidents for timeline replay."""
+    return {
+        "samples": runtime.storage.get_telemetry_replay(limit=limit),
+        "events": runtime.storage.get_recent_events(limit=30),
+    }
+
+
+@app.post("/api/logs/clear")
+def post_clear_logs() -> dict[str, Any]:
+    return runtime.handle_command(CommandRequest(action="clear_logs"))
+
+
+@app.post("/api/camera/push")
+async def post_camera_push(request: Request) -> dict[str, Any]:
+    """Accept raw JPEG or JSON {image_base64} from a companion browser/phone camera."""
+    ctype = (request.headers.get("content-type") or "").lower()
+    raw_bytes = b""
+    if "application/json" in ctype:
+        data = await request.json()
+        b64 = str(data.get("image_base64", "")).split(",")[-1]
+        if b64:
+            raw_bytes = base64.b64decode(b64)
+    elif "multipart/form-data" in ctype:
+        form = await request.form()
+        up = form.get("file")
+        if up is not None:
+            raw_bytes = await up.read()
+    else:
+        raw_bytes = await request.body()
+
+    ok = runtime.ai.push_external_jpeg(raw_bytes)
+    return {"ok": ok, "fps": runtime.ai.camera_fps, "camera_device": runtime.ai.camera_device_label}
 
 
 @app.post("/api/dataset/capture")
@@ -836,17 +1385,19 @@ def get_html_report() -> HTMLResponse:
 
 
 @app.get("/api/video_feed")
-async def video_feed(request: Request, max_frames: int | None = None) -> StreamingResponse:
-    """Smooth ~30 FPS MJPEG live stream directly from the UNO Q webcam."""
-
-    frame_sleep = 1.0 / max(10, runtime.cfg.video_fps)
+async def video_feed(request: Request, max_frames: int | None = None, hud: int | None = None) -> StreamingResponse:
+    """Zero-lag sequence-driven MJPEG live stream (~30 FPS) decoupled from AI inference."""
+    if hud is not None:
+        runtime.ai.hud_enabled = (hud != 0)
 
     async def frame_generator():
         sent = 0
+        last_seq = -1
         while True:
             if await request.is_disconnected():
                 break
-            jpg = runtime.ai.get_latest_jpeg()
+            seq, jpg = await asyncio.to_thread(runtime.ai.wait_next_frame, last_seq, 0.25)
+            last_seq = seq
             if jpg:
                 yield (
                     b"--frame\r\n"
@@ -855,7 +1406,6 @@ async def video_feed(request: Request, max_frames: int | None = None) -> Streami
                 sent += 1
                 if max_frames is not None and sent >= max_frames:
                     break
-            await asyncio.sleep(frame_sleep)
 
     return StreamingResponse(
         frame_generator(),

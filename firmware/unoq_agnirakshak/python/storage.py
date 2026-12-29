@@ -83,7 +83,52 @@ class LogStorage:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
+
+    def save_setting(self, key: str, value: Any) -> None:
+        raw = json.dumps(value)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                (key, raw),
+            )
+            conn.commit()
+
+    def load_all_settings(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            for r in rows:
+                try:
+                    out[r["key"]] = json.loads(r["value"])
+                except Exception:
+                    continue
+        return out
+
+    def clear_logs(self) -> dict[str, int]:
+        with self._lock, self._connect() as conn:
+            ev_count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            smp_count = conn.execute("SELECT COUNT(*) FROM telemetry_samples").fetchone()[0]
+            conn.execute("DELETE FROM events")
+            conn.execute("DELETE FROM telemetry_samples")
+            conn.commit()
+        if os.path.isdir(self._snap_dir):
+            for name in os.listdir(self._snap_dir):
+                fpath = os.path.join(self._snap_dir, name)
+                if os.path.isfile(fpath):
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+        return {"events_cleared": int(ev_count), "samples_cleared": int(smp_count)}
 
     def record_event(
         self,
@@ -224,3 +269,11 @@ class LogStorage:
 
     def export_events_json(self) -> str:
         return json.dumps(self.get_recent_events(limit=500), indent=2)
+
+    def get_telemetry_replay(self, limit: int = 160) -> list[dict[str, Any]]:
+        """Return chronological pose/sonar/sensor archive for mission timeline replay."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM telemetry_samples ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in reversed(rows)]

@@ -77,6 +77,7 @@ export default function App() {
   const [arenaWInput, setArenaWInput] = useState('4.0');
   const [arenaHInput, setArenaHInput] = useState('3.0');
   const [trimPwm, setTrimPwm] = useState(0);
+  const isLiveLan = (sourceMode === 'lan' || sourceMode === 'auto') && connStatus === 'online';
   const lastSpokenAlertRef = useRef('');
   const camStreamRef = useRef(null);
   const camPushTimerRef = useRef(null);
@@ -234,63 +235,6 @@ export default function App() {
     }
   }, [voiceEnabled, telemetry.hazard_level, telemetry.hazard_type, telemetry.pose?.zone, telemetry.ai?.triage?.label]);
 
-  const startHoldDrive = (leftPwm, rightPwm) => {
-    if (holdTimerRef.current) clearInterval(holdTimerRef.current);
-    dispatchCommand('manual_move', { left_pwm: leftPwm, right_pwm: rightPwm });
-    if (leftPwm !== 0 || rightPwm !== 0) {
-      holdTimerRef.current = setInterval(() => {
-        dispatchCommand('manual_move', { left_pwm: leftPwm, right_pwm: rightPwm });
-      }, 260);
-    }
-  };
-
-  const stopHoldDrive = () => {
-    if (holdTimerRef.current) {
-      clearInterval(holdTimerRef.current);
-      holdTimerRef.current = null;
-      dispatchCommand('manual_move', { left_pwm: 0, right_pwm: 0 });
-    }
-  };
-
-  useEffect(() => {
-    if (profile !== 'engineer') return undefined;
-    const keyMap = {
-      w: [170, 170],
-      arrowup: [170, 170],
-      s: [-160, -160],
-      arrowdown: [-160, -160],
-      a: [-165, 165],
-      arrowleft: [-165, 165],
-      d: [165, -165],
-      arrowright: [165, -165],
-    };
-    const onKeyDown = (e) => {
-      if (e.repeat) return;
-      const tag = (e.target?.tagName || '').toUpperCase();
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      const k = e.key.toLowerCase();
-      if (k === ' ') {
-        e.preventDefault();
-        stopHoldDrive();
-        dispatchCommand('manual_move', { left_pwm: 0, right_pwm: 0 });
-      } else if (keyMap[k]) {
-        e.preventDefault();
-        startHoldDrive(keyMap[k][0], keyMap[k][1]);
-      }
-    };
-    const onKeyUp = (e) => {
-      const k = e.key.toLowerCase();
-      if (keyMap[k]) stopHoldDrive();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      if (holdTimerRef.current) clearInterval(holdTimerRef.current);
-    };
-  }, [profile, isLiveLan, sourceMode, lanUrl]);
-
   useEffect(() => {
     localStorage.setItem('agni_v2_source', sourceMode);
     localStorage.setItem('agni_v2_lan_url', lanUrl);
@@ -427,8 +371,6 @@ export default function App() {
     }
   }, [sourceMode, lanUrl, firebaseUrl]);
 
-  const isLiveLan = (sourceMode === 'lan' || sourceMode === 'auto') && connStatus === 'online';
-
   const dispatchCommand = async (action, extra = {}) => {
     if (sourceMode === 'demo' || (sourceMode === 'auto' && !isLiveLan)) {
       setTelemetry((prev) => {
@@ -479,6 +421,63 @@ export default function App() {
       }).catch(() => {});
     }
   };
+
+  const startHoldDrive = (leftPwm, rightPwm) => {
+    if (holdTimerRef.current) clearInterval(holdTimerRef.current);
+    dispatchCommand('manual_move', { left_pwm: leftPwm, right_pwm: rightPwm });
+    if (leftPwm !== 0 || rightPwm !== 0) {
+      holdTimerRef.current = setInterval(() => {
+        dispatchCommand('manual_move', { left_pwm: leftPwm, right_pwm: rightPwm });
+      }, 260);
+    }
+  };
+
+  const stopHoldDrive = () => {
+    if (holdTimerRef.current) {
+      clearInterval(holdTimerRef.current);
+      holdTimerRef.current = null;
+      dispatchCommand('manual_move', { left_pwm: 0, right_pwm: 0 });
+    }
+  };
+
+  useEffect(() => {
+    if (profile !== 'engineer') return undefined;
+    const keyMap = {
+      w: [170, 170],
+      arrowup: [170, 170],
+      s: [-160, -160],
+      arrowdown: [-160, -160],
+      a: [-165, 165],
+      arrowleft: [-165, 165],
+      d: [165, -165],
+      arrowright: [165, -165],
+    };
+    const onKeyDown = (e) => {
+      if (e.repeat) return;
+      const tag = (e.target?.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const k = e.key.toLowerCase();
+      if (k === ' ') {
+        e.preventDefault();
+        stopHoldDrive();
+        dispatchCommand('manual_move', { left_pwm: 0, right_pwm: 0 });
+      } else if (keyMap[k]) {
+        e.preventDefault();
+        startHoldDrive(keyMap[k][0], keyMap[k][1]);
+      }
+    };
+    const onKeyUp = (e) => {
+      const k = e.key.toLowerCase();
+      if (keyMap[k]) stopHoldDrive();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      if (holdTimerRef.current) clearInterval(holdTimerRef.current);
+    };
+  }, [profile, isLiveLan, sourceMode, lanUrl]);
 
   const triggerHazardTest = async (type) => {
     if (isLiveLan) {

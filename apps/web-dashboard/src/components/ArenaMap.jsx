@@ -14,6 +14,10 @@ export default function ArenaMap({
   rthPath = [],
   gridCols = 16,
   gridRows = 12,
+  showOcc = true,
+  showHeat = true,
+  showWaypoints = true,
+  showTrail = true,
   editable = false,
   onAddWaypoint = null,
 }) {
@@ -62,8 +66,8 @@ export default function ArenaMap({
         height: 'auto',
         maxHeight: 450,
         borderRadius: 12,
-        background: '#080d17',
-        border: editable ? '1px solid rgba(56,189,248,0.55)' : '1px solid rgba(148,163,184,0.18)',
+        background: 'var(--map-bg)',
+        border: editable ? '1px solid var(--accent)' : '1px solid var(--border)',
         cursor: editable ? 'crosshair' : 'default',
       }}
     >
@@ -74,7 +78,7 @@ export default function ArenaMap({
       <rect x={SVG_W / 2} y={SVG_H / 2} width={SVG_W / 2} height={SVG_H / 2} fill="rgba(245,158,11,0.03)" />
 
       {/* Spatial Thermal / Gas Heatmap Overlay */}
-      {heatCells.map(([c, r, val], idx) => (
+      {showHeat && heatCells.map(([c, r, val], idx) => (
         <rect
           key={`heat-${idx}`}
           x={c * cellW}
@@ -86,7 +90,7 @@ export default function ArenaMap({
       ))}
 
       {/* 2D Ultrasonic Occupancy Grid Obstacles */}
-      {occCells.map(([c, r, val], idx) => (
+      {showOcc && occCells.map(([c, r, val], idx) => (
         <rect
           key={`occ-${idx}`}
           x={c * cellW + 1}
@@ -147,7 +151,7 @@ export default function ArenaMap({
       )}
 
       {/* Dynamic Patrol Waypoint Route */}
-      {waypoints.length >= 2 && (
+      {showWaypoints && waypoints.length >= 2 && (
         <polygon
           fill="none"
           stroke="rgba(16,185,129,0.35)"
@@ -156,7 +160,7 @@ export default function ArenaMap({
           points={wpPointsStr}
         />
       )}
-      {waypoints.map((wp, i) => {
+      {showWaypoints && waypoints.map((wp, i) => {
         const wx = toSvgX(wp[0]);
         const wy = toSvgY(wp[1]);
         return (
@@ -170,7 +174,7 @@ export default function ArenaMap({
       })}
 
       {/* Rover path trail */}
-      {pointsStr && (
+      {showTrail && pointsStr && (
         <polyline
           fill="none"
           stroke="#38bdf8"

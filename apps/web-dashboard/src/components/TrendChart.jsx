@@ -24,9 +24,9 @@ export default function TrendChart({ history }) {
         style={{
           width: '100%',
           height: 'auto',
-          background: '#080d17',
+          background: 'var(--map-bg)',
           borderRadius: 12,
-          border: '1px solid rgba(148,163,184,0.16)',
+          border: '1px solid var(--border)',
         }}
       >
         {[0.25, 0.5, 0.75].map((f) => (

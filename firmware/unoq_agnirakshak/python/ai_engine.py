@@ -816,35 +816,41 @@ class AgniAIEngine:
 
                 draw.text((22, 22), title, fill=(235, 242, 252))
                 draw.text(
-                    (22, 326),
-                    f"AI Score: {hazard_score * 100:.0f}%  |  Live Sim Stream",
+                    (22, 294),
+                    f"AI Score: {hazard_score * 100:.0f}%  |  Standby Diagnostic Feed",
                     fill=(110, 231, 183) if not sim_fire else (252, 165, 165),
                 )
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=75)
                 return buf.getvalue()
             return _FALLBACK_JPEG
-        frame = np.zeros((240, 320, 3), dtype=np.uint8)
-        frame[:] = (18, 22, 30)
-        cv2.rectangle(frame, (8, 8), (312, 232), (48, 60, 82), 1)
+        frame = np.zeros((360, 480, 3), dtype=np.uint8)
+        frame[:] = (12, 16, 26)
+        for gx in range(48, 480, 60):
+            cv2.line(frame, (gx, 42), (gx, 304), (24, 34, 52), 1)
+        for gy in range(48, 310, 52):
+            cv2.line(frame, (16, gy), (464, gy), (24, 34, 52), 1)
+        cv2.rectangle(frame, (10, 10), (470, 350), (48, 64, 92), 1)
+        sweep_x = int(240 + 170 * math.sin(time.time() * 1.4))
+        cv2.line(frame, (sweep_x, 42), (sweep_x, 302), (180, 130, 40), 2)
+        cv2.circle(frame, (sweep_x, 172), 10, (248, 189, 56), 2)
         if sim_fire:
-            cv2.circle(frame, (165, 130), 34, (0, 110, 255), -1)
-            cv2.circle(frame, (165, 136), 18, (0, 220, 255), -1)
-            cv2.rectangle(frame, (115, 82), (215, 178), (0, 60, 255), 2)
-            cv2.putText(
-                frame, "HAZARD 94%", (118, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 80, 255), 2
-            )
-        cv2.putText(frame, title, (16, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (235, 240, 250), 1)
+            cv2.circle(frame, (240, 172), 42, (0, 110, 255), -1)
+            cv2.circle(frame, (240, 178), 22, (0, 220, 255), -1)
+            cv2.rectangle(frame, (182, 112), (298, 232), (0, 60, 255), 2)
+            cv2.putText(frame, "HAZARD 94%", (186, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 80, 255), 2)
+        cv2.putText(frame, title[:38], (20, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (235, 240, 250), 1, cv2.LINE_AA)
         cv2.putText(
             frame,
-            f"AI Score: {hazard_score * 100:.0f}%",
-            (16, 218),
+            f"AI Score: {hazard_score * 100:.0f}%  |  Standby Diagnostic Feed",
+            (20, 294),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (120, 220, 180),
+            0.48,
+            (120, 220, 180) if not sim_fire else (130, 140, 255),
             1,
+            cv2.LINE_AA,
         )
-        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
         return buf.tobytes() if ok else b""
 
     def get_latest_jpeg(self) -> bytes:

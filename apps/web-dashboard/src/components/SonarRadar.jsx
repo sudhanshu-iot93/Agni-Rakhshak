@@ -47,9 +47,9 @@ export default function SonarRadar({ scan = [], panDeg = 90 }) {
           width: '100%',
           height: 'auto',
           maxHeight: 215,
-          background: '#080d17',
+          background: 'var(--map-bg)',
           borderRadius: 12,
-          border: '1px solid rgba(148,163,184,0.18)',
+          border: '1px solid var(--border)',
         }}
       >
         {[0.33, 0.66, 1.0].map((f) => (

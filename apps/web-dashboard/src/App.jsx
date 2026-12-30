@@ -11,11 +11,15 @@ import {
   Camera,
   CheckCircle2,
   Cpu,
+  Database,
   Download,
   FileText,
   Flame,
   Home,
+  Layers,
   MapPin,
+  Maximize2,
+  Palette,
   Pause,
   Play,
   Radar,
@@ -31,6 +35,7 @@ import {
   Volume2,
   VolumeX,
   Wrench,
+  X,
 } from 'lucide-react';
 import ArenaMap from './components/ArenaMap';
 import SonarRadar from './components/SonarRadar';
@@ -46,6 +51,8 @@ import {
 export default function App() {
   // Switchable Profile in Top Menu: 'responder' (simple) vs 'engineer' (technical)
   const [profile, setProfile] = useState(() => localStorage.getItem('agni_v2_profile') || 'responder');
+  const [theme, setTheme] = useState(() => localStorage.getItem('agni_v2_theme') || 'fireops');
+  const [tempUnit, setTempUnit] = useState(() => localStorage.getItem('agni_v2_temp_unit') || 'C');
   const [sourceMode, setSourceMode] = useState(() => localStorage.getItem('agni_v2_source') || 'auto');
   const [lanUrl, setLanUrl] = useState(() => {
     const saved = localStorage.getItem('agni_v2_lan_url');
@@ -77,6 +84,13 @@ export default function App() {
   const [arenaWInput, setArenaWInput] = useState('4.0');
   const [arenaHInput, setArenaHInput] = useState('3.0');
   const [trimPwm, setTrimPwm] = useState(0);
+  const [showOcc, setShowOcc] = useState(true);
+  const [showHeat, setShowHeat] = useState(true);
+  const [showWaypoints, setShowWaypoints] = useState(true);
+  const [showTrail, setShowTrail] = useState(true);
+  const [videoTheater, setVideoTheater] = useState(false);
+  const [datasetStats, setDatasetStats] = useState({});
+  const [captureNote, setCaptureNote] = useState('');
   const isLiveLan = (sourceMode === 'lan' || sourceMode === 'auto') && connStatus === 'online';
   const lastSpokenAlertRef = useRef('');
   const camStreamRef = useRef(null);
@@ -111,6 +125,39 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('agni_v2_profile', profile);
   }, [profile]);
+
+  useEffect(() => {
+    localStorage.setItem('agni_v2_theme', theme);
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.theme = theme;
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem('agni_v2_temp_unit', tempUnit);
+  }, [tempUnit]);
+
+  const fmtTemp = (c) => {
+    const val = Number(c ?? 26);
+    if (tempUnit === 'F') return `${(val * 1.8 + 32).toFixed(1)}°F`;
+    return `${val.toFixed(1)}°C`;
+  };
+
+  const captureTrainingSample = async (label) => {
+    if (!isLiveLan) return;
+    try {
+      const base = lanUrl.replace(/\/$/, '');
+      const res = await fetch(`${base}/api/dataset/capture?label=${encodeURIComponent(label)}`, { method: 'POST' });
+      if (res.ok) {
+        const d = await res.json();
+        setCaptureNote(`Saved ${label} frame #${d.class_count}`);
+        const st = await fetch(`${base}/api/dataset/stats`);
+        if (st.ok) setDatasetStats((await st.json()).counts || {});
+      }
+    } catch {
+      setCaptureNote('Dataset capture failed');
+    }
+  };
 
   useEffect(() => {
     localStorage.setItem('agni_v2_voice', String(voiceEnabled));
@@ -559,13 +606,39 @@ export default function App() {
             </span>
           </div>
 
+          <div className="profile-switch" role="group" aria-label="Theme">
+            {[
+              ['fireops', 'FireOps'],
+              ['emerald', 'Emerald'],
+              ['daylight', 'Daylight'],
+            ].map(([id, label]) => (
+              <button
+                key={id}
+                className={`profile-btn ${theme === id ? 'active' : ''}`}
+                style={{ padding: '5px 10px', fontSize: '0.75rem' }}
+                onClick={() => setTheme(id)}
+                title={`Switch to ${label} theme`}
+              >
+                <Palette size={13} /> {label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            className="btn sm"
+            onClick={() => setTempUnit((u) => (u === 'C' ? 'F' : 'C'))}
+            title="Switch Temperature Units"
+          >
+            °{tempUnit}
+          </button>
+
           <button
             className="btn"
             style={{ padding: '6px 11px', fontSize: '0.8rem' }}
             onClick={() => setVoiceEnabled((v) => !v)}
             title="Toggle Voice Alerts"
           >
-            {voiceEnabled ? <Volume2 size={15} color="#38bdf8" /> : <VolumeX size={15} color="#94a3b8" />}
+            {voiceEnabled ? <Volume2 size={15} color="var(--cyan)" /> : <VolumeX size={15} color="var(--muted)" />}
             {voiceEnabled ? 'Voice On' : 'Voice Muted'}
           </button>
 
@@ -663,6 +736,62 @@ export default function App() {
         </div>
       </section>
 
+      {/* Universal Mission & Safety Command Deck */}
+      <section className="command-deck">
+        <div className="action-row">
+          {telemetry.motors?.mode !== 'PATROL' || telemetry.state === 'IDLE' ? (
+            <button className="btn success sm" onClick={() => dispatchCommand('patrol')}>
+              <Play size={14} /> Start Patrol
+            </button>
+          ) : (
+            <button className="btn sm" onClick={() => dispatchCommand('pause')}>
+              <Pause size={14} /> Pause Rover
+            </button>
+          )}
+          <button className="btn sm" onClick={() => dispatchCommand('return_home')}>
+            <Home size={14} /> A* Return Home
+          </button>
+          <button
+            className={`btn sm ${telemetry.beacon?.siren_active ? 'danger' : ''}`}
+            onClick={() => dispatchCommand(telemetry.beacon?.siren_active ? 'silence_beacon' : 'trigger_beacon')}
+          >
+            {telemetry.beacon?.siren_active ? <BellOff size={14} /> : <Bell size={14} />}
+            {telemetry.beacon?.siren_active ? 'Silence Beacon' : 'Test Beacon'}
+          </button>
+          <button
+            className={`btn sm ${telemetry.motors?.suppress_armed ? 'warning' : ''}`}
+            onClick={() => dispatchCommand('arm_suppression')}
+          >
+            Auto-Suppress: {telemetry.motors?.suppress_active ? 'SWEEPING' : telemetry.motors?.suppress_armed ? 'ARMED' : 'OFF'}
+          </button>
+          <button
+            className={`btn sm ${telemetry.ai?.calibrated ? 'success' : ''}`}
+            onClick={() => dispatchCommand('calibrate')}
+          >
+            {telemetry.ai?.calibrated ? 'Room Calibrated' : 'Calibrate Room'}
+          </button>
+          <button className="btn sm" onClick={() => dispatchCommand('reset_pose')}>
+            <RotateCcw size={14} /> Clear Map
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <span className={`badge ${telemetry.mcu_connected || telemetry.simulated ? 'safe' : 'warn'}`}>
+            MCU: {telemetry.mcu_connected ? 'LIVE' : 'SIM'}
+          </span>
+          <span className={`badge ${telemetry.ai?.sensors_mlp?.available ? 'info' : 'warn'}`}>
+            MLP: {telemetry.ai?.sensors_mlp?.label || 'idle'} ({Math.round((telemetry.ai?.sensors_mlp?.confidence ?? 0) * 100)}%)
+          </span>
+          {(telemetry.diagnostics?.faults || []).length > 0 ? (
+            <span className="badge danger" title={telemetry.diagnostics.faults.join(', ')}>
+              <ShieldAlert size={12} /> {telemetry.diagnostics.faults.length} Unwired/Fault
+            </span>
+          ) : (
+            <span className="badge safe">All Sensors Wired</span>
+          )}
+        </div>
+      </section>
+
       {/* RESPONDER PROFILE (Full-Width 3-Column Command Center) */}
       {profile === 'responder' && (
         <>
@@ -670,13 +799,27 @@ export default function App() {
             <div className="card">
               <div className="card-head">
                 <div className="card-title">
-                  <MapPin size={18} color="#38bdf8" />
+                  <MapPin size={18} color="var(--accent)" />
                   Live Facility Patrol Map
                 </div>
-                <span className="card-sub">
-                  <strong>{telemetry.pose?.zone}</strong> ({telemetry.pose?.x}m, {telemetry.pose?.y}m)
-                </span>
+                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button className={`btn sm ${showOcc ? 'primary' : ''}`} onClick={() => setShowOcc((v) => !v)}>
+                    <Layers size={12} /> Obstacles
+                  </button>
+                  <button className={`btn sm ${showHeat ? 'primary' : ''}`} onClick={() => setShowHeat((v) => !v)}>
+                    Heat
+                  </button>
+                  <button className={`btn sm ${showWaypoints ? 'primary' : ''}`} onClick={() => setShowWaypoints((v) => !v)}>
+                    Route
+                  </button>
+                  <button className={`btn sm ${showTrail ? 'primary' : ''}`} onClick={() => setShowTrail((v) => !v)}>
+                    Trail
+                  </button>
+                </div>
               </div>
+              <p className="card-sub" style={{ marginBottom: 8 }}>
+                <strong>{telemetry.pose?.zone}</strong> ({telemetry.pose?.x}m, {telemetry.pose?.y}m, {telemetry.pose?.yaw}°) • Waypoint {telemetry.motors?.waypoint ?? 1}/{telemetry.motors?.waypoint_count ?? 4}
+              </p>
               <ArenaMap
                 pose={telemetry.pose}
                 hazards={telemetry.hazards}
@@ -688,7 +831,17 @@ export default function App() {
                 rthPath={telemetry.arena?.rth_path || []}
                 gridCols={telemetry.arena?.cols ?? 16}
                 gridRows={telemetry.arena?.rows ?? 12}
+                showOcc={showOcc}
+                showHeat={showHeat}
+                showWaypoints={showWaypoints}
+                showTrail={showTrail}
               />
+              <div className="legend-row">
+                <span><i className="legend-dot" style={{ background: '#94a3b8' }} />Obstacle</span>
+                <span><i className="legend-dot" style={{ background: '#f59e0b' }} />Thermal/Gas</span>
+                <span><i className="legend-dot" style={{ background: '#10b981' }} />Patrol WP</span>
+                <span><i className="legend-dot" style={{ background: '#22d3ee' }} />A* Return</span>
+              </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
                 {telemetry.arena?.plume_vector?.active && (
                   <span className="badge warn">
@@ -769,61 +922,103 @@ export default function App() {
               </div>
 
               {isLiveLan && (
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8, alignItems: 'center' }}>
-                  <button
-                    className="btn"
-                    style={{ padding: '4px 9px', fontSize: '0.75rem' }}
-                    onClick={() => {
-                      setHudEnabled((h) => !h);
-                      dispatchCommand('toggle_hud');
-                    }}
-                  >
-                    HUD: {hudEnabled ? 'ON' : 'OFF'}
-                  </button>
-                  <button
-                    className={`btn ${telemetry.ai?.camera_rotate_180 ? 'primary' : ''}`}
-                    style={{ padding: '4px 9px', fontSize: '0.75rem' }}
-                    onClick={() => dispatchCommand('rotate_camera')}
-                  >
-                    Rotate 180°
-                  </button>
-                  <button
-                    className="btn"
-                    style={{ padding: '4px 9px', fontSize: '0.75rem' }}
-                    onClick={() => setStreamNonce((n) => n + 1)}
-                  >
-                    <RefreshCw size={12} /> Reconnect
-                  </button>
-                  <a
-                    className="btn"
-                    style={{ padding: '4px 9px', fontSize: '0.75rem', textDecoration: 'none' }}
-                    href={`${lanUrl.replace(/\/$/, '')}/api/snapshot.jpg`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    <Download size={12} /> Snapshot
-                  </a>
-                  <button
-                    className={`btn ${camPushActive ? 'danger' : ''}`}
-                    style={{ padding: '4px 9px', fontSize: '0.75rem' }}
-                    onClick={toggleDeviceCamBridge}
-                  >
-                    <Video size={12} /> {camPushActive ? 'Stop Device Cam' : 'Use Device Cam'}
-                  </button>
-                </div>
+                <>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8, alignItems: 'center' }}>
+                    <button
+                      className="btn sm"
+                      onClick={() => {
+                        setHudEnabled((h) => !h);
+                        dispatchCommand('toggle_hud');
+                      }}
+                    >
+                      HUD: {hudEnabled ? 'ON' : 'OFF'}
+                    </button>
+                    <button
+                      className={`btn sm ${telemetry.ai?.camera_rotate_180 ? 'primary' : ''}`}
+                      onClick={() => dispatchCommand('rotate_camera')}
+                    >
+                      Rotate 180°
+                    </button>
+                    <button className="btn sm" onClick={() => setVideoTheater(true)}>
+                      <Maximize2 size={12} /> Expand
+                    </button>
+                    <button className="btn sm" onClick={() => setStreamNonce((n) => n + 1)}>
+                      <RefreshCw size={12} /> Reconnect
+                    </button>
+                    <a
+                      className="btn sm"
+                      style={{ textDecoration: 'none' }}
+                      href={`${lanUrl.replace(/\/$/, '')}/api/snapshot.jpg`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <Download size={12} /> Snapshot
+                    </a>
+                    <button
+                      className={`btn sm ${camPushActive ? 'danger' : ''}`}
+                      onClick={toggleDeviceCamBridge}
+                    >
+                      <Video size={12} /> {camPushActive ? 'Stop Device Cam' : 'Use Device Cam'}
+                    </button>
+                  </div>
+
+                  {/* Quick Turret Pan Aim + Dataset Capture */}
+                  <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 10, background: 'var(--surface-elevated)', border: '1px solid var(--border)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+                      <span className="card-sub mono">Turret Aim: {panSlider}°</span>
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        <button className="btn sm" onClick={() => { setPanSlider(35); dispatchCommand('set_pan', { pan_deg: 35, auto_sweep: false }); }}>35° R</button>
+                        <button className="btn sm" onClick={() => { setPanSlider(90); dispatchCommand('set_pan', { pan_deg: 90, auto_sweep: false }); }}>90° C</button>
+                        <button className="btn sm" onClick={() => { setPanSlider(145); dispatchCommand('set_pan', { pan_deg: 145, auto_sweep: false }); }}>145° L</button>
+                        <button className={`btn sm ${telemetry.motors?.auto_sweep ? 'primary' : ''}`} onClick={() => dispatchCommand('set_pan', { pan_deg: 90, auto_sweep: true })}>Auto</button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min="20"
+                      max="160"
+                      value={panSlider}
+                      onChange={(e) => {
+                        const deg = Number(e.target.value);
+                        setPanSlider(deg);
+                        dispatchCommand('set_pan', { pan_deg: deg, auto_sweep: false });
+                      }}
+                      style={{ width: '100%' }}
+                    />
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 }}>
+                      <span className="card-sub"><Database size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />Capture AI Sample:</span>
+                      <button className="btn sm" onClick={() => captureTrainingSample('normal')}>+ Normal ({datasetStats.normal ?? 0})</button>
+                      <button className="btn sm" onClick={() => captureTrainingSample('flame_source')}>+ Flame ({datasetStats.flame_source ?? 0})</button>
+                      <button className="btn sm" onClick={() => captureTrainingSample('smoke_hazard')}>+ Smoke ({datasetStats.smoke_hazard ?? 0})</button>
+                    </div>
+                    {captureNote && <p className="card-sub" style={{ marginTop: 4, color: 'var(--safe)' }}>{captureNote}</p>}
+                  </div>
+                </>
               )}
               {camPushNote && <p className="card-sub" style={{ marginTop: 4 }}>{camPushNote}</p>}
 
-              <div className="metric-grid" style={{ marginTop: 12, marginBottom: 0 }}>
+              <div className="metric-grid" style={{ marginTop: 10, marginBottom: 0, gridTemplateColumns: 'repeat(2, 1fr)' }}>
+                <div className="metric-card">
+                  <div className="metric-label"><span>Air / Dust</span><span>{telemetry.sensors?.mq_heating ? 'WARMING' : 'CLEAN'}</span></div>
+                  <div className="metric-val" style={{ fontSize: '1rem' }}>
+                    {telemetry.sensors?.pm25 ?? 0} µg/m³ • ~{telemetry.sensors?.mq2_ppm ?? 0} ppm
+                  </div>
+                </div>
+                <div className="metric-card">
+                  <div className="metric-label"><span>Temp / Power</span><span>{telemetry.motors?.speed_scale_pct ?? 100}% SPD</span></div>
+                  <div className="metric-val" style={{ fontSize: '1rem' }}>
+                    {fmtTemp(telemetry.sensors?.temp_c)} • {telemetry.sensors?.battery_v > 0 ? `${telemetry.sensors.battery_v.toFixed(1)}V` : '3S Ready'}
+                  </div>
+                </div>
                 <div className="metric-card">
                   <div className="metric-label"><span>Beacon Siren</span></div>
-                  <div className="metric-val" style={{ fontSize: '1.05rem' }}>
+                  <div className="metric-val" style={{ fontSize: '1rem' }}>
                     {telemetry.beacon?.siren_active ? 'SOUNDING' : 'STANDBY'}
                   </div>
                 </div>
                 <div className="metric-card">
                   <div className="metric-label"><span>360° IR Watch</span></div>
-                  <div className="metric-val" style={{ fontSize: '1.05rem' }}>
+                  <div className="metric-val" style={{ fontSize: '1rem' }}>
                     {(telemetry.sensors?.flame ?? 0) >= 0.35
                       ? `IR ${telemetry.sensors?.flame_dirs?.dominant ?? 'N'}`
                       : 'CLEAR (N/E/S/W)'}
@@ -941,7 +1136,7 @@ export default function App() {
             </div>
             <div className="metric-card">
               <div className="metric-label"><span>AHT30 Temp / RH</span><span className="mono">I²C</span></div>
-              <div className="metric-val">{telemetry.sensors?.temp_c}°C<span className="metric-unit">{telemetry.sensors?.humidity}%</span></div>
+              <div className="metric-val">{fmtTemp(telemetry.sensors?.temp_c)}<span className="metric-unit">{telemetry.sensors?.humidity}%</span></div>
             </div>
             <div className="metric-card">
               <div className="metric-label"><span>Turret US / Pan</span><span className="mono">D9/D11</span></div>
@@ -1433,6 +1628,27 @@ export default function App() {
             </div>
           </div>
         </>
+      )}
+      {videoTheater && (
+        <div className="modal-backdrop" onClick={() => setVideoTheater(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="card-head">
+              <div className="card-title">
+                <Camera size={18} color="var(--accent)" /> Live Rover Vision — {telemetry.state} ({Math.round(telemetry.camera_fps ?? 0)} FPS)
+              </div>
+              <button className="btn sm" onClick={() => setVideoTheater(false)}>
+                <X size={14} /> Close
+              </button>
+            </div>
+            <div style={{ width: '100%', maxHeight: '76vh', aspectRatio: '4 / 3', background: 'var(--map-bg)', borderRadius: 12, overflow: 'hidden' }}>
+              <img
+                src={`${lanUrl.replace(/\/$/, '')}/api/video_feed?hud=${hudEnabled ? 1 : 0}&r=${streamNonce}`}
+                alt="Expanded Rover Feed"
+                style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+              />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
